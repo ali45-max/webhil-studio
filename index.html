@@ -1,0 +1,553 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>WebHIL Studio — Live OpenStreetMap 3D Autonomous HIL &amp; WebSerial Bridge</title>
+<style>
+  :root {
+    --bg: #080c13;
+    --panel: rgba(13, 19, 30, 0.88);
+    --border: rgba(88, 166, 255, 0.22);
+    --cyan: #28e8d6;
+    --amber: #ff9d3b;
+    --danger: #ff4769;
+    --green: #2ee58a;
+    --text: #e6edf7;
+    --muted: #8a9bb5;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    overflow: hidden;
+    height: 100vh;
+    width: 100vw;
+  }
+  #glCanvas {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+    cursor: grab;
+  }
+  #glCanvas:active { cursor: grabbing; }
+
+  .hud-top {
+    position: fixed;
+    top: 14px; left: 16px; right: 344px;
+    display: flex; align-items: center; justify-content: space-between;
+    background: var(--panel);
+    backdrop-filter: blur(10px);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 10px 14px;
+    z-index: 10;
+    gap: 10px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .badge {
+    background: linear-gradient(135deg, #00d2ff, #2ee58a);
+    color: #061018;
+    font-weight: 800;
+    font-size: 11px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    letter-spacing: 0.6px;
+    white-space: nowrap;
+  }
+  .title { font-size: 14px; font-weight: 700; letter-spacing: -0.2px; }
+  .subtitle { font-size: 11px; color: var(--muted); }
+  .top-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+
+  .panel-right {
+    position: fixed;
+    top: 14px; right: 14px; bottom: 14px;
+    width: 318px;
+    background: var(--panel);
+    backdrop-filter: blur(12px);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    overflow-y: auto;
+    z-index: 10;
+  }
+  .section-lbl {
+    font-size: 10px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 1px;
+    color: var(--muted);
+    margin-bottom: 5px;
+  }
+  .btn-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 5px;
+  }
+  .osm-row {
+    display: flex;
+    gap: 5px;
+    margin-top: 6px;
+  }
+  input[type="text"] {
+    flex: 1;
+    min-width: 0;
+    background: rgba(5, 9, 16, 0.85);
+    color: var(--text);
+    border: 1px solid rgba(255,255,255,0.16);
+    border-radius: 8px;
+    padding: 7px 9px;
+    font-size: 12px;
+    outline: none;
+  }
+  input[type="text"]:focus { border-color: var(--cyan); }
+  button {
+    background: rgba(255,255,255,0.05);
+    color: var(--text);
+    border: 1px solid rgba(255,255,255,0.12);
+    border-radius: 8px;
+    padding: 7px 9px;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.14s ease;
+  }
+  button:hover { background: rgba(255,255,255,0.12); }
+  button.active {
+    background: rgba(40, 232, 214, 0.16);
+    border-color: var(--cyan);
+    color: var(--cyan);
+  }
+  button.active-warn {
+    background: rgba(255, 157, 59, 0.16);
+    border-color: var(--amber);
+    color: var(--amber);
+  }
+  button.active-danger {
+    background: rgba(255, 71, 105, 0.20);
+    border-color: var(--danger);
+    color: #ff7a92;
+  }
+  .btn-primary {
+    background: linear-gradient(135deg, #17c3b2, #2ee58a);
+    color: #051316;
+    border: none;
+    font-weight: 800;
+    width: 100%;
+    padding: 8px;
+  }
+  .btn-primary:hover { filter: brightness(1.08); }
+
+  .metrics-box {
+    background: rgba(5, 8, 14, 0.65);
+    border: 1px solid rgba(255,255,255,0.07);
+    border-radius: 10px;
+    padding: 9px 10px;
+    font-family: 'JetBrains Mono', 'Consolas', monospace;
+    font-size: 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .m-row { display: flex; justify-content: space-between; gap: 8px; }
+  .val-cyan { color: var(--cyan); font-weight: 700; }
+  .val-amber { color: var(--amber); font-weight: 700; }
+  .val-green { color: var(--green); font-weight: 700; }
+  .val-danger { color: var(--danger); font-weight: 700; }
+
+  #mapStatus {
+    margin-top: 5px;
+    font-size: 10.5px;
+    color: var(--cyan);
+    font-family: 'JetBrains Mono', 'Consolas', monospace;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  #scopeCanvas {
+    width: 100%;
+    height: 92px;
+    background: rgba(4, 7, 12, 0.85);
+    border: 1px solid rgba(255,255,255,0.08);
+    border-radius: 8px;
+  }
+
+  .hud-bottom {
+    position: fixed;
+    bottom: 14px; left: 16px;
+    background: var(--panel);
+    backdrop-filter: blur(8px);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 8px 14px;
+    font-size: 11.5px;
+    color: var(--muted);
+    z-index: 10;
+  }
+  .hud-bottom strong { color: var(--text); }
+  .cta-link {
+    display: block;
+    text-align: center;
+    font-size: 11px;
+    color: var(--cyan);
+    text-decoration: none;
+    padding: 6px;
+    border: 1px dashed rgba(40,232,214,0.35);
+    border-radius: 8px;
+  }
+  .cta-link:hover { background: rgba(40,232,214,0.08); }
+
+  @media (max-width: 1080px) {
+    .hud-top { right: 16px; flex-wrap: wrap; }
+    .panel-right { top: 106px; width: 280px; }
+  }
+  @media (max-width: 740px) {
+    .hud-top { right: 10px; left: 10px; top: 10px; }
+    .panel-right { top: auto; bottom: 10px; left: 10px; right: 10px; width: auto; max-height: 44vh; }
+    .hud-bottom { display: none; }
+  }
+</style>
+</head>
+<body>
+<canvas id="glCanvas"></canvas>
+
+<div class="hud-top">
+  <div class="brand">
+    <span class="badge">LIVE OSM + 3D HIL</span>
+    <div>
+      <div class="title">WebHIL Studio — Real-World 3D Map &amp; MCU Bridge</div>
+      <div class="subtitle">Live OpenStreetMap ENU Cities · 360° LiDAR · A* + MPC · Fault-Adaptive Control · WebSerial STM32</div>
+    </div>
+  </div>
+  <div class="top-actions">
+    <button id="btnCity" class="active">Synthetic Grid</button>
+    <button id="btnUturn">MPC U-Turn Trap</button>
+    <button id="btnReset">Reset [R]</button>
+  </div>
+</div>
+
+<div class="panel-right">
+  <div>
+    <div class="section-lbl">Real-World OpenStreetMap (Any City / GPS)</div>
+    <div class="btn-grid">
+      <button id="osmOrtakoy">Ortaköy, Istanbul</button>
+      <button id="osmMunich">Isartor, Munich</button>
+      <button id="osmGaziantep">Gaziantep</button>
+      <button id="osmTokyo">Shibuya, Tokyo</button>
+    </div>
+    <div class="osm-row">
+      <input id="osmQuery" type="text" placeholder="City or lat,lon (e.g. Karakoy Istanbul)" />
+      <button id="btnLoadOsm" style="border-color:var(--cyan); color:var(--cyan);">Fetch 3D</button>
+    </div>
+    <div id="mapStatus">Map: Synthetic 4x4 City</div>
+  </div>
+
+  <div>
+    <div class="section-lbl">Autonomy Brain Mode</div>
+    <div class="btn-grid">
+      <button id="mAdaptive" class="active">Adaptive Brain</button>
+      <button id="mPid">Classical PID</button>
+      <button id="mManual">WASD Manual</button>
+      <button id="mSerial">USB MCU HIL</button>
+    </div>
+  </div>
+
+  <div>
+    <div class="section-lbl">Live Fault Injection (Stress Test)</div>
+    <div class="btn-grid">
+      <button id="fSteer">Flip Steer</button>
+      <button id="fPower">Power -65%</button>
+      <button id="fNoise">Jam GPS/LiDAR</button>
+      <button id="fDrop">Drop Crate</button>
+    </div>
+  </div>
+
+  <div>
+    <div class="section-lbl">Real-Time Telemetry</div>
+    <div class="metrics-box">
+      <div class="m-row"><span>Speed / FPS</span><span id="mSpeed" class="val-cyan">0.0 m/s · 60 FPS</span></div>
+      <div class="m-row"><span>EKF Sigma (Uncert.)</span><span id="mEkf" class="val-green">±0.45 m</span></div>
+      <div class="m-row"><span>Learned Steer Polarity</span><span id="mPol" class="val-cyan">+1.00 (Normal)</span></div>
+      <div class="m-row"><span>Collisions / Time</span><span id="mCrash" class="val-amber">0 · 0.0s</span></div>
+      <div class="m-row"><span>Mission Status</span><span id="mGoal" class="val-green">NAVIGATING</span></div>
+    </div>
+  </div>
+
+  <div>
+    <div class="section-lbl">Steering vs Velocity Oscilloscope</div>
+    <canvas id="scopeCanvas" width="284" height="92"></canvas>
+  </div>
+
+  <div>
+    <div class="section-lbl">Direct USB Hardware Bridge (No OpenOCD)</div>
+    <button id="btnConnectUsb" class="btn-primary">Connect STM32 / ESP32 via WebSerial</button>
+    <div class="metrics-box" style="margin-top:5px; font-size:10.5px;">
+      <div class="m-row"><span>USB Link</span><span id="usbState" class="val-amber">Standalone Sim</span></div>
+      <div id="usbLog" style="color:#8a9bb5; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">Stream: $HIL,v,fLidar,l,r,x,z @ 921600</div>
+    </div>
+  </div>
+
+  <a class="cta-link" href="https://github.com/ali45-max/stm32-autonomous-hil-sim" target="_blank" rel="noopener">
+    Ali Arpacı · stm32-autonomous-hil-sim Repo ↗
+  </a>
+</div>
+
+<div class="hud-bottom">
+  <strong>Controls:</strong> Drag to Orbit · Scroll to Zoom · <strong>Click Road</strong> to set A* Destination · <strong>Shift + Click</strong> to Drop Crate · Test <strong>Flip Steer</strong> on real cities!
+</div>
+
+<script type="module">
+import { SimWorld } from "./sim_engine.js";
+import { WebGL3DView } from "./webgl_view.js";
+import { WebSerialBridge } from "./webserial_hil.js";
+import { OSM_PRESETS, geocodeLocation, fetchOsmRegion } from "./osm_map.js";
+
+const world = new SimWorld();
+const glCanvas = document.getElementById("glCanvas");
+const view3d = new WebGL3DView(glCanvas);
+const serial = new WebSerialBridge();
+const mapStatusEl = document.getElementById("mapStatus");
+
+const keys = new Set();
+window.addEventListener("keydown", (e) => {
+  if (document.activeElement && document.activeElement.tagName === "INPUT") return;
+  keys.add(e.key.toLowerCase());
+  if (e.key.toLowerCase() === "r") world.resetMission(world.preset);
+});
+window.addEventListener("keyup", (e) => keys.delete(e.key.toLowerCase()));
+
+// Mouse drag orbit vs Click to route vs Shift+Click to drop crate
+let dragging = false, downX = 0, downY = 0, lastX = 0, lastY = 0;
+glCanvas.addEventListener("mousedown", (e) => {
+  dragging = true;
+  downX = lastX = e.clientX;
+  downY = lastY = e.clientY;
+});
+window.addEventListener("mouseup", (e) => {
+  if (!dragging) return;
+  dragging = false;
+  const moved = Math.hypot(e.clientX - downX, e.clientY - downY);
+  if (moved < 5 && e.target === glCanvas) {
+    const pt = view3d.screenToGround(e.clientX, e.clientY);
+    if (pt && Math.abs(pt.x) < world.worldBound && Math.abs(pt.z) < world.worldBound) {
+      if (e.shiftKey) world.addObstacle(pt.x, pt.z);
+      else world.setGoalAt(pt.x, pt.z);
+    }
+  }
+});
+window.addEventListener("mousemove", (e) => {
+  if (!dragging) return;
+  view3d.camYaw += (e.clientX - lastX) * 0.007;
+  view3d.camPitch = Math.max(0.18, Math.min(1.42, view3d.camPitch + (e.clientY - lastY) * 0.006));
+  lastX = e.clientX; lastY = e.clientY;
+});
+glCanvas.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  view3d.camDist = Math.max(16, Math.min(180, view3d.camDist + e.deltaY * 0.05));
+}, { passive: false });
+
+const modeBtns = {
+  adaptive: document.getElementById("mAdaptive"),
+  pid: document.getElementById("mPid"),
+  manual: document.getElementById("mManual"),
+  webserial: document.getElementById("mSerial"),
+};
+function setMode(m) {
+  world.controllerMode = m;
+  for (const [k, btn] of Object.entries(modeBtns)) {
+    btn.className = (k === m) ? (k === "pid" ? "active-warn" : "active") : "";
+  }
+}
+modeBtns.adaptive.onclick = () => setMode("adaptive");
+modeBtns.pid.onclick = () => setMode("pid");
+modeBtns.manual.onclick = () => setMode("manual");
+modeBtns.webserial.onclick = () => setMode("webserial");
+
+const osmPresetBtns = {
+  ortakoy: document.getElementById("osmOrtakoy"),
+  munich: document.getElementById("osmMunich"),
+  gaziantep: document.getElementById("osmGaziantep"),
+  tokyo: document.getElementById("osmTokyo")
+};
+function clearTopAndOsmActive() {
+  document.getElementById("btnCity").className = "";
+  document.getElementById("btnUturn").className = "";
+  for (const b of Object.values(osmPresetBtns)) b.className = "";
+}
+
+async function loadLiveCity(lat, lon, label, activeBtn = null) {
+  mapStatusEl.textContent = `Fetching OSM streets for ${label || `${lat.toFixed(4)},${lon.toFixed(4)}`}...`;
+  mapStatusEl.style.color = "#ff9d3b";
+  try {
+    const region = await fetchOsmRegion(lat, lon, label);
+    world.loadOsmRegion(region);
+    clearTopAndOsmActive();
+    if (activeBtn) activeBtn.className = "active";
+    syncFaultButtons();
+    view3d.camDist = 64.0;
+    mapStatusEl.textContent = `LIVE OSM: ${region.label} · ${region.edges.length} roads · ${region.buildings.length} bldgs`;
+    mapStatusEl.style.color = "#2ee58a";
+  } catch (err) {
+    mapStatusEl.textContent = `OSM Error: ${err.message}`;
+    mapStatusEl.style.color = "#ff4769";
+  }
+}
+
+for (const [key, btn] of Object.entries(osmPresetBtns)) {
+  const p = OSM_PRESETS[key];
+  btn.onclick = () => loadLiveCity(p.lat, p.lon, p.label, btn);
+}
+
+async function searchAndLoadOsm() {
+  const q = document.getElementById("osmQuery").value.trim();
+  if (!q) return;
+  mapStatusEl.textContent = `Geocoding "${q}"...`;
+  mapStatusEl.style.color = "#ff9d3b";
+  try {
+    const loc = await geocodeLocation(q);
+    await loadLiveCity(loc.lat, loc.lon, loc.label, null);
+  } catch (err) {
+    mapStatusEl.textContent = `Search Error: ${err.message}`;
+    mapStatusEl.style.color = "#ff4769";
+  }
+}
+document.getElementById("btnLoadOsm").onclick = searchAndLoadOsm;
+document.getElementById("osmQuery").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") searchAndLoadOsm();
+});
+
+document.getElementById("btnCity").onclick = (e) => {
+  clearTopAndOsmActive();
+  world.resetMission("city");
+  e.target.className = "active";
+  view3d.camDist = 48.0;
+  mapStatusEl.textContent = "Map: Synthetic 4x4 City";
+  mapStatusEl.style.color = "#28e8d6";
+  syncFaultButtons();
+};
+document.getElementById("btnUturn").onclick = (e) => {
+  clearTopAndOsmActive();
+  world.resetMission("uturn");
+  e.target.className = "active";
+  view3d.camDist = 44.0;
+  mapStatusEl.textContent = "Map: MPC U-Turn Testbed";
+  mapStatusEl.style.color = "#28e8d6";
+  syncFaultButtons();
+};
+document.getElementById("btnReset").onclick = () => {
+  world.resetMission(world.preset);
+  syncFaultButtons();
+};
+
+const fSteer = document.getElementById("fSteer");
+const fPower = document.getElementById("fPower");
+const fNoise = document.getElementById("fNoise");
+function syncFaultButtons() {
+  fSteer.className = world.faultSteerFlip ? "active-danger" : "";
+  fPower.className = world.faultThrottleDrop ? "active-danger" : "";
+  fNoise.className = world.faultLidarNoise ? "active-danger" : "";
+}
+fSteer.onclick = () => { world.faultSteerFlip = !world.faultSteerFlip; syncFaultButtons(); };
+fPower.onclick = () => { world.faultThrottleDrop = !world.faultThrottleDrop; syncFaultButtons(); };
+fNoise.onclick = () => { world.faultLidarNoise = !world.faultLidarNoise; syncFaultButtons(); };
+document.getElementById("fDrop").onclick = () => {
+  const ox = world.car.x + Math.cos(world.car.yaw) * 9.0;
+  const oz = world.car.z + Math.sin(world.car.yaw) * 9.0;
+  world.addObstacle(ox, oz);
+};
+
+document.getElementById("btnConnectUsb").onclick = async () => {
+  const st = document.getElementById("usbState");
+  if (serial.connected) {
+    await serial.disconnect();
+    st.textContent = "Standalone Sim";
+    st.className = "val-amber";
+    return;
+  }
+  try {
+    await serial.connect(921600);
+    st.textContent = "USB CONNECTED";
+    st.className = "val-green";
+    setMode("webserial");
+  } catch (err) {
+    st.textContent = "No USB / Unsupported";
+    st.className = "val-danger";
+    document.getElementById("usbLog").textContent = err.message;
+  }
+};
+
+const scope = document.getElementById("scopeCanvas");
+const sctx = scope.getContext("2d");
+const steerHist = [], vHist = [];
+
+let lastTime = performance.now(), fpsAccum = 0, fpsFrames = 0, displayFps = 60;
+let frameCounter = 0;
+
+function tick(now) {
+  const dt = Math.min(0.05, (now - lastTime) / 1000);
+  lastTime = now;
+  fpsAccum += dt; fpsFrames++;
+  if (fpsAccum >= 0.4) {
+    displayFps = fpsFrames / fpsAccum;
+    fpsAccum = 0; fpsFrames = 0;
+  }
+
+  const man = {
+    throttle: (keys.has("w") || keys.has("arrowup") ? 0.9 : 0) - (keys.has("s") || keys.has("arrowdown") ? 0.7 : 0),
+    steer: (keys.has("d") || keys.has("arrowright") ? 0.5 : 0) - (keys.has("a") || keys.has("arrowleft") ? 0.5 : 0)
+  };
+
+  world.step(1 / 60, man, serial.connected ? serial.externalCmd : null);
+  if (serial.connected && (frameCounter % 2 === 0)) serial.sendTelemetry(world);
+  view3d.render(world);
+
+  if (frameCounter % 3 === 0) {
+    document.getElementById("mSpeed").textContent = `${world.car.v.toFixed(1)} m/s · ${displayFps.toFixed(0)} FPS`;
+    document.getElementById("mEkf").textContent = `±${world.ekf.sigma.toFixed(2)} m`;
+    const polEl = document.getElementById("mPol");
+    polEl.textContent = `${world.estSteerCorr >= 0 ? "+" : ""}${world.estSteerCorr.toFixed(2)} ${world.estSteerSign < 0 ? "(ADAPTED!)" : "(Normal)"}`;
+    polEl.className = world.estSteerSign < 0 ? "val-amber" : "val-cyan";
+    const crEl = document.getElementById("mCrash");
+    crEl.textContent = `${world.crashCount} · ${world.missionTime.toFixed(1)}s`;
+    crEl.className = world.crashCount > 0 ? "val-danger" : "val-green";
+    const gEl = document.getElementById("mGoal");
+    gEl.textContent = world.goalReached ? "PARKED (Click road!)" : "NAVIGATING";
+    gEl.className = world.goalReached ? "val-cyan" : "val-green";
+    if (serial.connected) document.getElementById("usbLog").textContent = serial.lastRxText;
+
+    steerHist.push(world.car.steer);
+    vHist.push(world.car.v / 14.0);
+    if (steerHist.length > 95) { steerHist.shift(); vHist.shift(); }
+
+    sctx.clearRect(0, 0, scope.width, scope.height);
+    sctx.strokeStyle = "rgba(255,255,255,0.12)";
+    sctx.beginPath(); sctx.moveTo(0, 46); sctx.lineTo(scope.width, 46); sctx.stroke();
+
+    const plot = (arr, scale, col) => {
+      if (arr.length < 2) return;
+      sctx.strokeStyle = col; sctx.lineWidth = 2; sctx.beginPath();
+      for (let i = 0; i < arr.length; i++) {
+        const x = (i / 94) * scope.width;
+        const y = 46 - arr[i] * scale;
+        if (i === 0) sctx.moveTo(x, y); else sctx.lineTo(x, y);
+      }
+      sctx.stroke();
+    };
+    plot(steerHist, 58, "#28e8d6");
+    plot(vHist, 36, "#ff9d3b");
+  }
+  frameCounter++;
+  requestAnimationFrame(tick);
+}
+
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>
