@@ -15,7 +15,7 @@ import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
 import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
 import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
 import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
-import { latLonToENU } from "./osm_map.js?v=14";
+import { latLonToENU } from "./osm_map.js?v=15";
 
 const satTexCache = new Map();
 
@@ -393,6 +393,18 @@ export class WebGL3DView {
         );
         this.pathLine.frustumCulled = false;
         this.scene.add(this.pathLine);
+
+        // Preallocated MPC Kinematic Rollout Arc (amber horizon trace during U-turns)
+        this.mpcPos = new Float32Array(24 * 3);
+        this.mpcGeom = new THREE.BufferGeometry();
+        this.mpcGeom.setAttribute("position", new THREE.BufferAttribute(this.mpcPos, 3));
+        this.mpcGeom.setDrawRange(0, 0);
+        this.mpcLine = new THREE.Line(
+            this.mpcGeom,
+            new THREE.LineBasicMaterial({ color: 0xff9d3b })
+        );
+        this.mpcLine.frustumCulled = false;
+        this.scene.add(this.mpcLine);
     }
 
     setBaseMapMode(mode) {
@@ -754,6 +766,26 @@ export class WebGL3DView {
         }
         this.pathGeom.attributes.position.needsUpdate = true;
         this.pathGeom.setDrawRange(0, pCnt);
+
+        // Update 14-Candidate MPC Predicted Trajectory Horizon
+        if (world.mpcBestTraj && world.mpcBestTraj.length > 0) {
+            this.mpcPos[0] = world.car.x;
+            this.mpcPos[1] = 0.30;
+            this.mpcPos[2] = world.car.z;
+            let mCnt = 1;
+            for (const mp of world.mpcBestTraj) {
+                if (mCnt >= 24) break;
+                const o = mCnt * 3;
+                this.mpcPos[o] = mp.x;
+                this.mpcPos[o + 1] = 0.30;
+                this.mpcPos[o + 2] = mp.z;
+                mCnt++;
+            }
+            this.mpcGeom.attributes.position.needsUpdate = true;
+            this.mpcGeom.setDrawRange(0, mCnt);
+        } else {
+            this.mpcGeom.setDrawRange(0, 0);
+        }
 
         // Update 360-deg LiDAR Scan Rays
         const hits = world.lidarHits;

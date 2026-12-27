@@ -294,8 +294,11 @@
   </div>
 
   <div>
-    <div class="section-lbl">Steering vs Velocity Oscilloscope</div>
-    <canvas id="scopeCanvas" width="284" height="92"></canvas>
+    <div class="section-lbl">D2Q9 Wave Cortex &amp; Oscilloscope</div>
+    <div style="display:flex; gap:6px; align-items:stretch;">
+      <canvas id="d2q9Canvas" width="64" height="64" title="16x16 D2Q9 Reafference Lattice (+1 Left | Power Center | -1 Right)" style="width:64px; height:92px; background:#04070c; border:1px solid rgba(255,255,255,0.1); border-radius:8px; image-rendering:pixelated;"></canvas>
+      <canvas id="scopeCanvas" width="214" height="92" style="flex:1;"></canvas>
+    </div>
   </div>
 
   <div>
@@ -317,10 +320,10 @@
 </div>
 
 <script type="module">
-import { SimWorld } from "./sim_engine.js?v=14";
-import { WebGL3DView } from "./webgl_view.js?v=14";
-import { WebSerialBridge } from "./webserial_hil.js?v=14";
-import { OSM_PRESETS, geocodeLocation, fetchOsmRegion } from "./osm_map.js?v=14";
+import { SimWorld } from "./sim_engine.js?v=15";
+import { WebGL3DView } from "./webgl_view.js?v=15";
+import { WebSerialBridge } from "./webserial_hil.js?v=15";
+import { OSM_PRESETS, geocodeLocation, fetchOsmRegion } from "./osm_map.js?v=15";
 
 const world = new SimWorld();
 const glCanvas = document.getElementById("glCanvas");
@@ -514,6 +517,8 @@ document.getElementById("btnConnectUsb").onclick = async () => {
 
 const scope = document.getElementById("scopeCanvas");
 const sctx = scope.getContext("2d");
+const d2q9Canvas = document.getElementById("d2q9Canvas");
+const dctx = d2q9Canvas.getContext("2d");
 const steerHist = [], vHist = [];
 
 let lastTime = performance.now(), fpsAccum = 0, fpsFrames = 0, displayFps = 60;
@@ -554,9 +559,26 @@ function tick(now) {
     crEl.textContent = `${world.crashCount} · ${world.missionTime.toFixed(1)}s`;
     crEl.className = world.crashCount > 0 ? "val-danger" : "val-green";
     const gEl = document.getElementById("mGoal");
-    gEl.textContent = world.goalReached ? "PARKED (Click road!)" : "NAVIGATING";
-    gEl.className = world.goalReached ? "val-cyan" : "val-green";
+    gEl.textContent = world.goalReached ? "PARKED (Click road!)" : world.autoState;
+    gEl.className = world.autoState === "MPC_UTURN" ? "val-amber" : (world.goalReached ? "val-cyan" : "val-green");
     if (serial.connected) document.getElementById("usbLog").textContent = serial.lastRxText;
+
+    // Render 16x16 D2Q9 Reafference Lattice Activity
+    const cxObj = world.cortex;
+    for (let y = 0; y < 16; y++) {
+      for (let x = 0; x < 16; x++) {
+        const idx = y * 16 + x;
+        if (cxObj.obstacle[idx]) {
+          dctx.fillStyle = "#1e293b";
+        } else {
+          const e = Math.min(1, cxObj.rho[idx] * 1.45);
+          if (x <= 4) dctx.fillStyle = `rgb(${Math.floor(20 + 20 * e)}, ${Math.floor(30 + 205 * e)}, ${Math.floor(45 + 185 * e)})`;
+          else if (x >= 11) dctx.fillStyle = `rgb(${Math.floor(25 + 230 * e)}, ${Math.floor(22 + 55 * e)}, ${Math.floor(38 + 75 * e)})`;
+          else dctx.fillStyle = `rgb(${Math.floor(22 + 230 * e)}, ${Math.floor(28 + 145 * e)}, ${Math.floor(40 + 20 * e)})`;
+        }
+        dctx.fillRect(x * 4, y * 4, 4, 4);
+      }
+    }
 
     steerHist.push(world.car.steer);
     vHist.push(world.car.v / 14.0);
