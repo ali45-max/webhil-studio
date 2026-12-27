@@ -5,7 +5,7 @@
 // Upper Layer: 16x16 D2Q9 Wave / Phonon Reafference Cortex (Anomalies & Gains)
 // ============================================================================
 
-import { D2Q9Cortex } from "./d2q9_cortex.js?v=15";
+import { D2Q9Cortex } from "./d2q9_cortex.js?v=16";
 
 function wrapRad(a) {
     while (a > Math.PI) a -= 2 * Math.PI;
@@ -94,13 +94,17 @@ export class SimWorld {
         this.missionTime = 0;
         this.goalReached = false;
 
-        this.autoState = "LANE_FOLLOW"; // "LANE_FOLLOW" | "MPC_UTURN" | "PARKED"
+        this.autoState = "LANE_FOLLOW"; // "LANE_FOLLOW" | "REVERSE_ARC" | "MPC_UTURN" | "PARKED"
         this.mpcPrevGear = 1;
         this.mpcGearHoldT = 0;
         this.mpcStallT = 0;
         this.lockedUturnYaw = this.car ? this.car.yaw : 0;
         this.lockedUturnPt = { x: this.car ? this.car.x : 0, z: this.car ? this.car.z : 0 };
         this.mpcBestTraj = [];
+        this.reverseArcPts = [];
+        this.reverseArcTimer = 0;
+        this.uturnTimer = 0;
+        this.tempAvoidPts = [];
     }
 
     resetMission(preset = "city") {
@@ -388,8 +392,16 @@ export class SimWorld {
                 let obsCost = 0;
                 for (const o of this.dynamicObstacles) {
                     if (Math.hypot(mx - o.x, mz - o.z) < 4.0 || Math.hypot(nbNd.x - o.x, nbNd.z - o.z) < 3.6) {
-                        obsCost = 450.0; // Reroute dynamically around blocked street!
+                        obsCost = 450.0;
                         break;
+                    }
+                }
+                if (obsCost === 0 && this.tempAvoidPts) {
+                    for (const tp of this.tempAvoidPts) {
+                        if (Math.hypot(mx - tp.x, mz - tp.z) < 4.2 || Math.hypot(nbNd.x - tp.x, nbNd.z - tp.z) < 3.8) {
+                            obsCost = 450.0;
+                            break;
+                        }
                     }
                 }
                 const tg = curG + edge.cost + obsCost;
@@ -494,14 +506,90 @@ export class SimWorld {
         return { steerRad, speedScale, alphaDeg, targetYaw, reached: false };
     }
 
+    _getRearAxlePos(x, z, yaw) {
+        const halfWb = 1.325; // 2.65m wheelbase * 0.5
+        return { x: x - Math.cos(yaw) * halfWb, z: z - Math.sin(yaw) * halfWb };
+    }
+
     /**
-     * Exact 14-candidate kinematic MPC U-Turn rollout from main_sim.py
+     * Port of build_precision_reverse_park_path & r_turn circular arc builder from main_sim.py
+     * Builds a smooth collision-checked circular arc using minimum turn radius r_turn = L / tan(34 deg).
+     */
+    _buildTurnArc(goalYaw, turnDirSign, reverse = true) {
+        const L = 2.65;
+        const maxRad = (34.0 * Math.PI) / 180;
+        const dtArc = 0.14;
+        const vArc = reverse ? -4.0 : 4.4;
+        const steerRad = (reverse ? -turnDirSign : turnDirSign) * maxRad;
+        const tanD = Math.tan(steerRad);
+
+        let x = this.car.x, z = this.car.z, yaw = this.car.yaw;
+        const pts = [];
+        for (let i = 0; i < 12; i++) {
+            const yawRate = (vArc / L) * tanD;
+            yaw = wrapRad(yaw + yawRate * dtArc);
+            x += Math.cos(yaw) * vArc * dtArc;
+            z += Math.sin(yaw) * vArc * dtArc;
+            if (i >= 2 && this.isPointBlocked(x, z, 0.85)) break;
+            const ref = reverse ? this._getRearAxlePos(x, z, yaw) : { x, z };
+            pts.push({ x: ref.x, z: ref.z });
+            if (Math.abs(wrapRad(goalYaw - yaw)) < 0.45 && i >= 3) break;
+        }
+        return pts;
+    }
+
+    /**
+     * Exact port of precision_track_trajectory(reverse=True/False) from main_sim.py
+     * Uses rear-axle reference + negated Ackermann steering while backing up along circular arcs.
+     */
+    _precisionTrackArc(trajPts, reverse = true) {
+        if (!trajPts || trajPts.length === 0) return { steerRad: 0, reached: true, distGoal: 0 };
+        const L = 2.65;
+        const ref = reverse ? this._getRearAxlePos(this.car.x, this.car.z, this.ekf.yaw) : { x: this.car.x, z: this.car.z };
+        const fx = Math.cos(this.ekf.yaw), fz = Math.sin(this.ekf.yaw);
+        const moveFx = reverse ? -fx : fx;
+        const moveFz = reverse ? -fz : fz;
+
+        while (trajPts.length > 1) {
+            const tp = trajPts[0];
+            const dx = tp.x - ref.x, dz = tp.z - ref.z;
+            const dist = Math.hypot(dx, dz);
+            const dotM = dx * moveFx + dz * moveFz;
+            if (dist < 1.15 || (dist < 2.8 && dotM < 0)) trajPts.shift();
+            else break;
+        }
+
+        const goal = trajPts[trajPts.length - 1];
+        const distGoal = Math.hypot(goal.x - ref.x, goal.z - ref.z);
+        if (distGoal < 0.65 && trajPts.length <= 1) return { steerRad: 0, reached: true, distGoal };
+
+        const lookIdx = Math.min(trajPts.length - 1, reverse ? 1 : 2);
+        const lp = trajPts[lookIdx];
+        const ldx = lp.x - ref.x, ldz = lp.z - ref.z;
+        const ld = Math.max(0.55, Math.hypot(ldx, ldz));
+
+        const desiredBodyYaw = reverse ? Math.atan2(-ldz, -ldx) : Math.atan2(ldz, ldx);
+        const alpha = wrapRad(desiredBodyYaw - this.ekf.yaw);
+        const deltaRad = reverse
+            ? Math.atan2(-2.0 * L * Math.sin(alpha), ld)
+            : Math.atan2( 2.0 * L * Math.sin(alpha), ld);
+
+        const maxRad = (34.0 * Math.PI) / 180;
+        return {
+            steerRad: Math.max(-maxRad, Math.min(maxRad, deltaRad)),
+            reached: false,
+            distGoal
+        };
+    }
+
+    /**
+     * Compact narrow-street Kinematic MPC U-Turn rollout (dt=0.14s, horizon=5 -> fits ~3.2m urban lanes)
      */
     _mpcRolloutUTurn(goalYaw, refPt, frontCone, rearMin) {
         const steerCandidatesDeg = [-34, -24, -14, 0, 14, 24, 34];
         const gearCandidates = [1, -1];
-        const horizonSteps = 6;
-        const dtStep = 0.22;
+        const horizonSteps = 5;
+        const dtStep = 0.14;
         const L = 2.65;
 
         const currErrDeg = Math.abs((wrapRad(goalYaw - this.ekf.yaw) * 180) / Math.PI);
@@ -512,8 +600,8 @@ export class SimWorld {
 
         for (const gear of gearCandidates) {
             if (gear > 0 && frontCone < 2.2) continue;
-            if (gear < 0 && rearMin < 2.2) continue;
-            const vSim = gear > 0 ? 4.6 : -4.2;
+            if (gear < 0 && rearMin < 2.0) continue;
+            const vSim = gear > 0 ? 4.4 : -4.0;
 
             for (const steerDeg of steerCandidatesDeg) {
                 if (Math.abs(steerDeg) < 5 && currErrDeg > 40) continue;
@@ -527,7 +615,7 @@ export class SimWorld {
                     yaw = wrapRad(yaw + yawRate * dtStep);
                     x += Math.cos(yaw) * vSim * dtStep;
                     z += Math.sin(yaw) * vSim * dtStep;
-                    if (this.isPointBlocked(x, z, 0.90)) break;
+                    if (this.isPointBlocked(x, z, 0.80)) break;
                     validSteps++;
                     traj.push({ x, z });
                 }
@@ -536,12 +624,14 @@ export class SimWorld {
                 const endErrDeg = Math.abs((wrapRad(goalYaw - yaw) * 180) / Math.PI);
                 const yawImprove = currErrDeg - endErrDeg;
                 const distRef = refPt ? Math.hypot(x - refPt.x, z - refPt.z) : 0;
+                const snapEnd = this.snapToRoad(x, z);
+                const roadCenterPen = this.mapMode === "osm" ? Math.hypot(x - snapEnd.x, z - snapEnd.z) : 0;
                 const steerMag = Math.abs(steerDeg) / 34.0;
 
-                let score = (yawImprove * 15.0) + (validSteps * 5.5) - (endErrDeg * 1.2) - (distRef * 0.20) + (steerMag * 10.0);
-                if (gear === this.mpcPrevGear && this.mpcStallT < 0.45) score += 16.0;
-                else if (gear !== this.mpcPrevGear && this.mpcStallT >= 0.45) score += 35.0;
-                else if (this.mpcGearHoldT < 0.55 && this.mpcStallT < 0.45) score -= 22.0;
+                let score = (yawImprove * 16.0) + (validSteps * 6.0) - (endErrDeg * 1.1) - (distRef * 0.14) - (roadCenterPen * 1.8) + (steerMag * 10.0);
+                if (gear === this.mpcPrevGear && this.mpcStallT < 0.40) score += 15.0;
+                else if (gear !== this.mpcPrevGear && this.mpcStallT >= 0.40) score += 35.0;
+                else if (this.mpcGearHoldT < 0.50 && this.mpcStallT < 0.40) score -= 22.0;
 
                 if (score > bestScore) {
                     bestScore = score;
@@ -573,14 +663,17 @@ export class SimWorld {
             this.mpcBestTraj = [];
         }
 
-        // Extract front/rear LiDAR clearance + reactive close-obstacle nudge
+        // Extract front/rear/left/right LiDAR clearance + reactive close-obstacle nudge
         let avoidSteer = 0.0;
         let frontMin = 28.0;
         let rearMin = 28.0;
+        let leftClear = 0.0, rightClear = 0.0;
         let avoidCount = 0;
         for (let i = 0; i < 72; i++) {
             const normA = wrapRad((i * Math.PI * 2) / 72);
             const d = this.lidarRays[i];
+            if (normA > 0.15 && normA < 1.35) rightClear += d;
+            if (normA < -0.15 && normA > -1.35) leftClear += d;
             if (Math.abs(normA) < 0.34 && d < frontMin) frontMin = d;
             if (Math.abs(normA) > 2.65 && d < rearMin) rearMin = d;
             if (Math.abs(normA) < 0.72 && d < 7.2) {
@@ -612,15 +705,41 @@ export class SimWorld {
             const pp = this._computePurePursuit(isAdaptive ? this.cortex.lookaheadScale : 1.0);
             rawTurnAlphaDeg = pp.alphaDeg;
 
-            // Trigger Ali's 14-Candidate Kinematic MPC U-Turn when blocked or heading >105 deg off route
-            if (this.autoState !== "MPC_UTURN") {
-                const needUturn = (frontMin < 2.2) || (Math.abs(pp.alphaDeg) > 105.0 && frontMin < 11.0) || (this.stuckTimer > 0.65);
-                if (needUturn) {
-                    this.autoState = "MPC_UTURN";
-                    const lookPt = this.waypoints[Math.min(this.waypoints.length - 1, 2)] || this.parkGoal;
-                    this.lockedUturnYaw = Math.atan2(lookPt.z - this.car.z, lookPt.x - this.car.x);
+            // Trigger 3-Point K-Turn Reverse Arc + Re-planned A* when front is blocked or >105 deg off route
+            if (this.autoState !== "REVERSE_ARC" && this.autoState !== "MPC_UTURN") {
+                const blockedFront = frontMin < 2.4;
+                const stuckSpin = this.stuckTimer > 0.55;
+                const sharpReverseReq = Math.abs(pp.alphaDeg) > 105.0 && frontMin < 11.5;
+
+                if (blockedFront || stuckSpin || sharpReverseReq) {
+                    if (blockedFront || stuckSpin) {
+                        // Mark space 3.5m ahead as temporary roadblock so A* immediately reroutes OUT!
+                        this.tempAvoidPts.push({
+                            x: this.car.x + Math.cos(this.car.yaw) * 3.5,
+                            z: this.car.z + Math.sin(this.car.yaw) * 3.5
+                        });
+                        if (this.tempAvoidPts.length > 6) this.tempAvoidPts.shift();
+                        this.computeAStarRoute();
+                    }
+
+                    const newPp = this._computePurePursuit(1.0);
+                    const exitTargetYaw = (Math.abs(newPp.alphaDeg) > 30) ? newPp.targetYaw : wrapRad(this.car.yaw + Math.PI);
+                    this.lockedUturnYaw = exitTargetYaw;
                     this.lockedUturnPt = { x: this.car.x, z: this.car.z };
-                    this.mpcPrevGear = rearMin > frontMin ? -1 : 1;
+                    const turnSign = wrapRad(exitTargetYaw - this.car.yaw) >= 0 ? 1 : -1;
+                    const sideSign = (leftClear > rightClear) ? -1 : 1;
+                    const chosenDir = Math.abs(wrapRad(exitTargetYaw - this.car.yaw)) > 2.3 ? sideSign : turnSign;
+
+                    // Start Ali's r_turn Rear-Axle Reverse Arc if rear has room, else jump straight to compact MPC
+                    if (rearMin > 2.4 && (blockedFront || stuckSpin || frontMin < 5.5)) {
+                        this.reverseArcPts = this._buildTurnArc(this.lockedUturnYaw, chosenDir, true);
+                        this.autoState = this.reverseArcPts.length >= 2 ? "REVERSE_ARC" : "MPC_UTURN";
+                        this.reverseArcTimer = 0;
+                    } else {
+                        this.autoState = "MPC_UTURN";
+                    }
+                    this.uturnTimer = 0;
+                    this.mpcPrevGear = this.autoState === "REVERSE_ARC" ? -1 : 1;
                     this.mpcGearHoldT = 0;
                     this.mpcStallT = 0;
                     this.stuckTimer = 0;
@@ -628,18 +747,45 @@ export class SimWorld {
             }
 
             let rawSteer = 0, rawThr = 0;
-            if (this.autoState === "MPC_UTURN") {
+            if (this.autoState === "REVERSE_ARC") {
+                this.reverseArcTimer += dt;
+                const arcRes = this._precisionTrackArc(this.reverseArcPts, true);
+                this.mpcBestTraj = this.reverseArcPts;
+                const currErrDeg = Math.abs((wrapRad(this.lockedUturnYaw - this.ekf.yaw) * 180) / Math.PI);
+
+                if (arcRes.reached || rearMin < 1.6 || this.reverseArcTimer > 2.2 || (currErrDeg < 55.0 && frontMin > 4.2 && this.reverseArcTimer > 0.7)) {
+                    this.autoState = (currErrDeg < 42.0 && frontMin > 4.2) ? "LANE_FOLLOW" : "MPC_UTURN";
+                    this.uturnTimer = 0;
+                    this.mpcPrevGear = 1;
+                    this.mpcGearHoldT = 0;
+                    this.mpcStallT = 0;
+                    rawSteer = 0;
+                    rawThr = 0.25;
+                } else {
+                    rawSteer = arcRes.steerRad;
+                    const tgtV = -4.0;
+                    rawThr = Math.max(-0.85, Math.min(0.4, (tgtV - this.car.v) * 0.65));
+                }
+            } else if (this.autoState === "MPC_UTURN") {
+                this.uturnTimer += dt;
                 this.mpcGearHoldT += dt;
                 if (Math.abs(this.car.v) < 0.7) this.mpcStallT += dt;
                 else this.mpcStallT = 0;
 
                 const currErrDeg = Math.abs((wrapRad(this.lockedUturnYaw - this.ekf.yaw) * 180) / Math.PI);
-                if (currErrDeg < 26.0 && frontMin > 3.5) {
+                if ((currErrDeg < 38.0 || Math.abs(pp.alphaDeg) < 42.0) && frontMin > 4.2) {
                     this.autoState = "LANE_FOLLOW";
                     this.mpcBestTraj = [];
                     this.computeAStarRoute();
                     rawSteer = pp.steerRad;
                     rawThr = 0.45;
+                } else if (this.uturnTimer > 4.0 && rearMin > 2.5) {
+                    // Re-seed a fresh reverse arc if tight K-turn needs another backward swing
+                    const sideSign = (leftClear > rightClear) ? -1 : 1;
+                    this.reverseArcPts = this._buildTurnArc(this.lockedUturnYaw, sideSign, true);
+                    this.autoState = this.reverseArcPts.length >= 2 ? "REVERSE_ARC" : "MPC_UTURN";
+                    this.reverseArcTimer = 0;
+                    this.uturnTimer = 0;
                 } else {
                     const mpc = this._mpcRolloutUTurn(this.lockedUturnYaw, this.lockedUturnPt, frontMin, rearMin);
                     if (mpc.gear !== this.mpcPrevGear) {
@@ -649,7 +795,7 @@ export class SimWorld {
                     }
                     this.mpcBestTraj = mpc.traj;
                     rawSteer = (mpc.steerDeg * Math.PI) / 180;
-                    const tgtV = mpc.gear > 0 ? 4.8 : -4.2;
+                    const tgtV = mpc.gear > 0 ? 4.4 : -4.0;
                     rawThr = Math.max(-0.85, Math.min(0.95, (tgtV - this.car.v) * 0.65));
                 }
             } else {
@@ -695,7 +841,7 @@ export class SimWorld {
             }
         }
 
-        if (!this.goalReached && this.autoState !== "MPC_UTURN" && Math.abs(this.car.v) < 0.7) this.stuckTimer += dt;
+        if (!this.goalReached && this.autoState !== "MPC_UTURN" && this.autoState !== "REVERSE_ARC" && Math.abs(this.car.v) < 0.7) this.stuckTimer += dt;
         else this.stuckTimer = Math.max(0, this.stuckTimer - dt * 2.0);
 
         this.prevYaw = this.car.yaw;

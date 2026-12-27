@@ -320,10 +320,10 @@
 </div>
 
 <script type="module">
-import { SimWorld } from "./sim_engine.js?v=15";
-import { WebGL3DView } from "./webgl_view.js?v=15";
-import { WebSerialBridge } from "./webserial_hil.js?v=15";
-import { OSM_PRESETS, geocodeLocation, fetchOsmRegion } from "./osm_map.js?v=15";
+import { SimWorld } from "./sim_engine.js?v=16";
+import { WebGL3DView } from "./webgl_view.js?v=16";
+import { WebSerialBridge } from "./webserial_hil.js?v=16";
+import { OSM_PRESETS, geocodeLocation, fetchOsmRegion } from "./osm_map.js?v=16";
 
 const world = new SimWorld();
 const glCanvas = document.getElementById("glCanvas");
@@ -560,7 +560,7 @@ function tick(now) {
     crEl.className = world.crashCount > 0 ? "val-danger" : "val-green";
     const gEl = document.getElementById("mGoal");
     gEl.textContent = world.goalReached ? "PARKED (Click road!)" : world.autoState;
-    gEl.className = world.autoState === "MPC_UTURN" ? "val-amber" : (world.goalReached ? "val-cyan" : "val-green");
+    gEl.className = (world.autoState === "MPC_UTURN" || world.autoState === "REVERSE_ARC") ? "val-amber" : (world.goalReached ? "val-cyan" : "val-green");
     if (serial.connected) document.getElementById("usbLog").textContent = serial.lastRxText;
 
     // Render 16x16 D2Q9 Reafference Lattice Activity
