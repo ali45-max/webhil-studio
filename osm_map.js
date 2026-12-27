@@ -134,7 +134,54 @@ function buildPolygonObject(nds, tags, rawNodes) {
     return finalizePolygon(rawPts, tags, 260);
 }
 
-function stitchOuterWays(wayIdList, waysById) {
+function pointInPoly2D(px, pz, pts) {
+    let inside = false;
+    for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+        const xi = pts[i].x, zi = pts[i].z;
+        const xj = pts[j].x, zj = pts[j].z;
+        if (((zi > pz) !== (zj > pz)) && (px < ((xj - xi) * (pz - zi)) / ((zj - zi) || 1e-9) + xi)) {
+            inside = !inside;
+        }
+    }
+    return inside;
+}
+
+function doesBuildingCrossRoad(b, edges) {
+    for (const e of edges) {
+        if (e.struct === "BRIDGE" || e.struct === "TUNNEL") continue;
+        const eMinX = Math.min(e.x1, e.x2), eMaxX = Math.max(e.x1, e.x2);
+        const eMinZ = Math.min(e.z1, e.z2), eMaxZ = Math.max(e.z1, e.z2);
+        if (b.maxX < eMinX || b.minX > eMaxX || b.maxZ < eMinZ || b.minZ > eMaxZ) continue;
+        const dx = e.x2 - e.x1, dz = e.z2 - e.z1;
+        const len = Math.hypot(dx, dz);
+        const steps = Math.max(2, Math.min(24, Math.ceil(len / 3.0)));
+        // Test strictly interior points along the road centerline (15%..85% + midpoint)
+        for (let k = 1; k < steps; k++) {
+            const t = k / steps;
+            const rx = e.x1 + dx * t;
+            const rz = e.z1 + dz * t;
+            if (rx >= b.minX && rx <= b.maxX && rz >= b.minZ && rz <= b.maxZ) {
+                if (pointInPoly2D(rx, rz, b.pts)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+function isElevatedOrUnderground(tags) {
+    if (!tags) return false;
+    if (tags.is_underground || tags.location === "underground") return true;
+    const layer = parseInt(tags.layer || "0", 10);
+    if (!Number.isNaN(layer) && layer < 0) return true;
+    const minH = parseFloat(tags.min_height || tags["building:min_height"] || "0");
+    if (!Number.isNaN(minH) && minH >= 2.2) return true;
+    const minLv = parseFloat(tags["building:min_level"] || tags.min_floor || "0");
+    if (!Number.isNaN(minLv) && minLv >= 1) return true;
+    if (tags.bridge && tags.bridge !== "no" && tags.bridge !== "false") return true;
+    return false;
+}
+
+function stitchOuterWays(wayIdList, waysById, rawNodes) {
     const chains = wayIdList
         .map((id) => waysById.get(id)?.nds)
         .filter((nds) => nds && nds.length >= 2)
@@ -173,7 +220,13 @@ function stitchOuterWays(wayIdList, waysById) {
                 }
             }
         }
-        if (cur.length >= 4) rings.push(cur);
+        if (cur.length >= 4) {
+            const p0 = rawNodes.get(cur[0]), p1 = rawNodes.get(cur[cur.length - 1]);
+            // Reject unclosed rings whose endpoints don't match cleanly (prevents 200m diagonal wall artifacts!)
+            if (cur[0] === cur[cur.length - 1] || (p0 && p1 && Math.hypot(p0.x - p1.x, p0.z - p1.z) < 4.0)) {
+                rings.push(cur);
+            }
+        }
     }
     return rings;
 }
@@ -208,7 +261,7 @@ async function fetchOvertureBuildings(cLat, cLon, radiusM) {
         for (let i = 0; i < layer.length; i++) {
             const feat = layer.feature(i);
             const props = feat.properties || {};
-            if (props.is_underground) continue;
+            if (isElevatedOrUnderground(props)) continue;
             const geo = feat.toGeoJSON(tx, ty, Z);
             const g = geo.geometry;
             if (!g) continue;
@@ -251,7 +304,7 @@ export async function geocodeLocation(query) {
 }
 
 export async function fetchOsmRegion(lat, lon, label = "") {
-    const key = `v5:${lat.toFixed(4)},${lon.toFixed(4)}`;
+    const key = `v6:${lat.toFixed(4)},${lon.toFixed(4)}`;
     if (tileCache.has(key)) return tileCache.get(key);
 
     const radiusM = 245.0;
@@ -321,7 +374,7 @@ export async function fetchOsmRegion(lat, lon, label = "") {
         for (const t of rel.getElementsByTagName("tag")) {
             tags[t.getAttribute("k")] = t.getAttribute("v");
         }
-        if (!tags.building && !tags["building:part"]) continue;
+        if ((!tags.building && !tags["building:part"]) || isElevatedOrUnderground(tags)) continue;
         const outerWays = [];
         for (const m of rel.getElementsByTagName("member")) {
             if (m.getAttribute("type") === "way" && (m.getAttribute("role") === "outer" || m.getAttribute("role") === "")) {
@@ -331,7 +384,7 @@ export async function fetchOsmRegion(lat, lon, label = "") {
             }
         }
         if (outerWays.length === 0) continue;
-        for (const ring of stitchOuterWays(outerWays, waysById)) {
+        for (const ring of stitchOuterWays(outerWays, waysById, rawNodes)) {
             const b = buildPolygonObject(ring, tags, rawNodes);
             if (b) { b.source = "osm"; osmBuildings.push(b); }
         }
@@ -387,6 +440,12 @@ export async function fetchOsmRegion(lat, lon, label = "") {
             }
         } else if ((tags.building || tags["building:part"]) && nds.length >= 3 && !seenWayBuildings.has(wid)) {
             seenWayBuildings.add(wid);
+            if (isElevatedOrUnderground(tags)) continue;
+            // Require closed way loop (prevents giant unclosed diagonal building ribbons crossing roads!)
+            const pFirst = rawNodes.get(nds[0]), pLast = rawNodes.get(nds[nds.length - 1]);
+            if (nds[0] !== nds[nds.length - 1] && (!pFirst || !pLast || Math.hypot(pFirst.x - pLast.x, pFirst.z - pLast.z) > 4.0)) {
+                continue;
+            }
             const b = buildPolygonObject(nds, tags, rawNodes);
             if (b) { b.source = "osm"; osmBuildings.push(b); }
         } else if (tags.highway && FOOT_HIGHWAYS.has(tags.highway) && nds.length >= 2) {
@@ -411,32 +470,29 @@ export async function fetchOsmRegion(lat, lon, label = "") {
                         lp.push({ x: p.x, z: p.z });
                     }
                 }
-                if (lp.length >= 3) landPolygons.push({ pts: lp, kind });
+                if (lp.length >= 3) {
+                    const pStart = rawNodes.get(nds[0]), pEnd = rawNodes.get(nds[nds.length - 1]);
+                    if (nds[0] === nds[nds.length - 1] || (pStart && pEnd && Math.hypot(pStart.x - pEnd.x, pStart.z - pEnd.z) < 6.0)) {
+                        landPolygons.push({ pts: lp, kind });
+                    }
+                }
             }
         }
     }
 
-    // Hybrid Deduplication: Keep OSM buildings AND fill missing gaps from Overture Satellite-AI
-    // (Also drop Overture buildings whose centroid sits right on an OSM road centerline)
-    const buildings = osmBuildings.slice();
+    // Reject any OSM or Overture building polygon crossing a drivable street centerline!
+    const cleanOsmBuildings = osmBuildings.filter((b) => !doesBuildingCrossRoad(b, edges));
+    const buildings = cleanOsmBuildings.slice();
     let overtureAdded = 0;
     for (const ob of overtureBldgs) {
-        let skip = false;
-        for (const sb of osmBuildings) {
-            if (ob.minX <= sb.maxX + 1.5 && ob.maxX >= sb.minX - 1.5 &&
-                ob.minZ <= sb.maxZ + 1.5 && ob.maxZ >= sb.minZ - 1.5) {
-                skip = true;
-                break;
-            }
-        }
+        let skip = doesBuildingCrossRoad(ob, edges);
         if (!skip) {
-            for (const e of edges) {
-                const dx = e.x2 - e.x1, dz = e.z2 - e.z1;
-                const l2 = dx * dx + dz * dz;
-                if (l2 < 0.1) continue;
-                const t = Math.max(0, Math.min(1, ((ob.cx - e.x1) * dx + (ob.cz - e.z1) * dz) / l2));
-                const d = Math.hypot(ob.cx - (e.x1 + t * dx), ob.cz - (e.z1 + t * dz));
-                if (d < e.width * 0.35) { skip = true; break; }
+            for (const sb of cleanOsmBuildings) {
+                if (ob.minX <= sb.maxX + 1.5 && ob.maxX >= sb.minX - 1.5 &&
+                    ob.minZ <= sb.maxZ + 1.5 && ob.maxZ >= sb.minZ - 1.5) {
+                    skip = true;
+                    break;
+                }
             }
         }
         if (!skip) {
@@ -459,7 +515,7 @@ export async function fetchOsmRegion(lat, lon, label = "") {
         footPolylines,
         landPolygons,
         buildings,
-        osmBldgCount: osmBuildings.length,
+        osmBldgCount: cleanOsmBuildings.length,
         overtureBldgCount: overtureAdded
     };
     tileCache.set(key, region);

@@ -15,7 +15,7 @@ import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
 import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
 import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
 import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
-import { latLonToENU } from "./osm_map.js?v=12";
+import { latLonToENU } from "./osm_map.js?v=14";
 
 const satTexCache = new Map();
 
@@ -241,68 +241,103 @@ export class WebGL3DView {
     }
 
     _buildCarModel() {
+        // Exact Three.js port of Ali Arpacı's signature VCU vehicle from stm32-autonomous-hil-sim/main_sim.py
         this.carGroup = new THREE.Group();
-        const bodyMat = new THREE.MeshStandardMaterial({
-            color: 0x22e3d0, roughness: 0.28, metalness: 0.65
-        });
-        this.carBodyMat = bodyMat;
-        const cabinMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.12, metalness: 0.85 });
-        const wheelMat = new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.82 });
-        const headMat = new THREE.MeshBasicMaterial({ color: 0xe0f2fe });
-        const tailMat = new THREE.MeshBasicMaterial({ color: 0xff2a55 });
+        const modelRoot = new THREE.Group();
+        modelRoot.scale.setScalar(0.86); // Proportion-locked to narrow European/Istanbul alleys
 
-        // Main aerodynamic lower body
-        const chassis = new THREE.Mesh(new THREE.BoxGeometry(3.4, 0.56, 1.72), bodyMat);
-        chassis.position.set(0, 0.54, 0);
-        chassis.castShadow = true;
-        this.carGroup.add(chassis);
+        const pinkMain  = new THREE.MeshStandardMaterial({ color: 0xee5caa, roughness: 0.28, metalness: 0.55 });
+        const pinkDark  = new THREE.MeshStandardMaterial({ color: 0xcd448e, roughness: 0.35, metalness: 0.45 });
+        const pinkLight = new THREE.MeshStandardMaterial({ color: 0xfc84c4, roughness: 0.24, metalness: 0.60 });
+        const glassMat  = new THREE.MeshStandardMaterial({ color: 0x1c2430, roughness: 0.12, metalness: 0.88 });
+        const stripeBlk = new THREE.MeshStandardMaterial({ color: 0x14161a, roughness: 0.55, metalness: 0.20 });
+        const doorWhite = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.40 });
+        const redTrim   = new THREE.MeshStandardMaterial({ color: 0xdc2828, roughness: 0.35 });
+        const wheelMat  = new THREE.MeshStandardMaterial({ color: 0x16181c, roughness: 0.82 });
+        const headMat   = new THREE.MeshBasicMaterial({ color: 0xffffff });
+        this.brakeMat   = new THREE.MeshBasicMaterial({ color: 0x7a1212 });
+        this.modeLedMat = new THREE.MeshBasicMaterial({ color: 0x22e3d0 });
 
-        // Hood accent & Glass cabin
-        const cabin = new THREE.Mesh(new THREE.BoxGeometry(1.75, 0.48, 1.38), cabinMat);
-        cabin.position.set(-0.22, 1.02, 0);
-        cabin.castShadow = true;
-        this.carGroup.add(cabin);
+        const boxUnit = new THREE.BoxGeometry(1, 1, 1);
+        const addPart = (ux, uy, uz, sx, sy, sz, mat, rxDeg = 0, ryDeg = 0) => {
+            const m = new THREE.Mesh(boxUnit, mat);
+            m.position.set(uz, uy, ux);
+            m.scale.set(sz, sy, sx);
+            if (rxDeg) m.rotation.z = -(rxDeg * Math.PI) / 180;
+            if (ryDeg) m.rotation.y = -(ryDeg * Math.PI) / 180;
+            m.castShadow = true;
+            m.receiveShadow = true;
+            modelRoot.add(m);
+            return m;
+        };
 
-        // Spinning 360° Roof LiDAR Puck
-        this.lidarTurret = new THREE.Group();
-        this.lidarTurret.position.set(-0.15, 1.34, 0);
-        const puck = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.26, 0.18, 16), cabinMat);
-        const ring = new THREE.Mesh(
-            new THREE.CylinderGeometry(0.255, 0.255, 0.05, 16),
-            new THREE.MeshBasicMaterial({ color: 0xff2b5e })
-        );
-        ring.position.y = 0.02;
-        this.lidarTurret.add(puck, ring);
-        this.carGroup.add(this.lidarTurret);
-
-        // Headlights + Taillights
-        for (const sz of [-0.56, 0.56]) {
-            const hl = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.16, 0.34), headMat);
-            hl.position.set(1.71, 0.58, sz);
-            const tl = new THREE.Mesh(new THREE.BoxGeometry(0.10, 0.16, 0.36), tailMat);
-            tl.position.set(-1.71, 0.58, sz);
-            this.carGroup.add(hl, tl);
+        // Main lower tub, splitter, nose aero, sloped hood & hood race stripe
+        addPart(0, 0.36, 0.0,  2.05, 0.34, 4.35, pinkMain);
+        addPart(0, 0.22, 0.1,  2.12, 0.16, 4.10, pinkDark);
+        addPart(0, 0.42, 2.15, 1.88, 0.34, 0.65, pinkMain, 14);
+        addPart(0, 0.30, 2.38, 1.62, 0.24, 0.35, pinkDark, 28);
+        addPart(0, 0.56, 1.55, 1.92, 0.30, 1.35, pinkMain, 9);
+        addPart(0, 0.69, 1.48, 0.76, 0.04, 1.25, stripeBlk, 9);
+        for (const sx of [-0.20, 0.0, 0.20]) {
+            addPart(sx, 0.715, 1.48, 0.07, 0.02, 1.22, pinkLight, 9);
         }
+        // Flared fenders & quarter panels
+        for (const fx of [-0.86, 0.86]) {
+            addPart(fx, 0.64,  1.35, 0.46, 0.34, 1.25, pinkLight);
+            addPart(fx, 0.52,  1.35, 0.50, 0.22, 1.35, pinkMain);
+            addPart(fx, 0.62, -1.30, 0.48, 0.62, 1.45, pinkMain);
+        }
+        // Cabin, slanted windshield, roof cap & fastback slope
+        addPart(0, 1.05, -0.35, 1.46, 0.62, 1.65, pinkMain);
+        addPart(0, 1.36, -0.35, 1.28, 0.14, 1.45, pinkLight);
+        addPart(0, 1.02,  0.68, 1.32, 0.78, 0.10, glassMat, -42);
+        addPart(0, 0.96, -1.48, 1.40, 0.52, 1.25, pinkMain, 28);
+        // Side racing badges
+        for (const side of [-1, 1]) {
+            addPart(side * 1.04, 0.56, -0.25, 0.04, 0.34, 0.95, doorWhite);
+            addPart(side * 1.05, 0.62, -0.10, 0.03, 0.08, 0.35, redTrim);
+        }
+        // Roof mode status lightbar + Spinning 360° LiDAR Mast (main_sim.py signature!)
+        addPart(0, 1.45, -0.70, 0.92, 0.06, 0.10, this.modeLedMat);
+        addPart(0, 1.62, -0.15, 0.34, 0.42, 0.34, redTrim);
+        this.lidarTurret = new THREE.Group();
+        this.lidarTurret.position.set(-0.15, 1.88, 0);
+        const cap = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.08, 0.38), stripeBlk);
+        const scanner = new THREE.Mesh(
+            new THREE.CylinderGeometry(0.18, 0.18, 0.14, 16),
+            new THREE.MeshBasicMaterial({ color: 0x00eb82 })
+        );
+        scanner.position.y = 0.09;
+        this.lidarTurret.add(cap, scanner);
+        modelRoot.add(this.lidarTurret);
 
-        // 4 Real Wheels (front 2 pivot with steering!)
+        // Angled dual headlights & brake taillights
+        addPart(-0.68, 0.52, 2.28, 0.36, 0.12, 0.08, headMat, 0, -18);
+        addPart( 0.68, 0.52, 2.28, 0.36, 0.12, 0.08, headMat, 0,  18);
+        addPart(-0.65, 0.62, -2.18, 0.42, 0.18, 0.08, this.brakeMat);
+        addPart( 0.65, 0.62, -2.18, 0.42, 0.18, 0.08, this.brakeMat);
+
+        // 4 Steerable & Spinning Wheels
         this.wheels = [];
-        const wheelGeo = new THREE.CylinderGeometry(0.36, 0.36, 0.26, 16);
+        const wheelGeo = new THREE.CylinderGeometry(0.38, 0.38, 0.28, 16);
         wheelGeo.rotateX(Math.PI * 0.5);
         const wheelSpecs = [
-            { x: 1.08, z: -0.88, front: true },
-            { x: 1.08, z:  0.88, front: true },
-            { x: -1.08, z: -0.88, front: false },
-            { x: -1.08, z:  0.88, front: false }
+            { x:  1.35, z: -1.02, front: true },
+            { x:  1.35, z:  1.02, front: true },
+            { x: -1.35, z: -1.02, front: false },
+            { x: -1.35, z:  1.02, front: false }
         ];
         for (const ws of wheelSpecs) {
             const pivot = new THREE.Group();
-            pivot.position.set(ws.x, 0.36, ws.z);
+            pivot.position.set(ws.x, 0.38, ws.z);
             const mesh = new THREE.Mesh(wheelGeo, wheelMat);
             mesh.castShadow = true;
             pivot.add(mesh);
-            this.carGroup.add(pivot);
+            modelRoot.add(pivot);
             this.wheels.push({ pivot, mesh, front: ws.front });
         }
+
+        this.carGroup.add(modelRoot);
         this.scene.add(this.carGroup);
     }
 
@@ -672,12 +707,13 @@ export class WebGL3DView {
         this.sun.target.position.set(cx, 0, cz);
         this.sun.target.updateMatrixWorld();
 
-        // Update Autonomous EV Pose, Wheels & LiDAR Puck
+        // Update Autonomous EV Pose, Mode Lightbar, Brake Lights, Wheels & LiDAR Puck
         this.carGroup.position.set(world.car.x, 0, world.car.z);
         this.carGroup.rotation.y = -world.car.yaw;
-        this.carBodyMat.color.setHex(
+        this.modeLedMat.color.setHex(
             world.controllerMode === "adaptive" ? 0x22e3d0 : (world.controllerMode === "pid" ? 0xff9d3b : 0x60a5fa)
         );
+        this.brakeMat.color.setHex(world.car.throttle < -0.05 ? 0xff2b4f : 0x6e0f0f);
         this.lidarTurret.rotation.y += 0.16;
         for (const wh of this.wheels) {
             if (wh.front) wh.pivot.rotation.y = -world.car.steer;
