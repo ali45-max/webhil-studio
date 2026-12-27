@@ -4,6 +4,17 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>WebHIL Studio — Live OpenStreetMap 3D Autonomous HIL &amp; WebSerial Bridge</title>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/",
+    "pmtiles": "https://cdn.jsdelivr.net/npm/pmtiles@3.2.1/+esm",
+    "@mapbox/vector-tile": "https://cdn.jsdelivr.net/npm/@mapbox/vector-tile@2.0.3/+esm",
+    "pbf": "https://cdn.jsdelivr.net/npm/pbf@4.0.1/+esm"
+  }
+}
+</script>
 <style>
   :root {
     --bg: #080c13;
@@ -229,13 +240,14 @@
   <div class="top-actions">
     <button id="btnCity" class="active">Synthetic Grid</button>
     <button id="btnUturn">MPC U-Turn Trap</button>
+    <button id="btnSat" class="active">Base: Vector Urban</button>
     <button id="btnReset">Reset [R]</button>
   </div>
 </div>
 
 <div class="panel-right">
   <div>
-    <div class="section-lbl">Real-World OpenStreetMap (Any City / GPS)</div>
+    <div class="section-lbl">Test Arena (Live GPS / City Vector)</div>
     <div class="btn-grid">
       <button id="osmOrtakoy">Ortaköy, Istanbul</button>
       <button id="osmMunich">Isartor, Munich</button>
@@ -272,6 +284,7 @@
   <div>
     <div class="section-lbl">Real-Time Telemetry</div>
     <div class="metrics-box">
+      <div class="m-row"><span>Active Street</span><span id="mStreet" class="val-cyan" style="max-width:165px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Synthetic Grid Ave</span></div>
       <div class="m-row"><span>Speed / FPS</span><span id="mSpeed" class="val-cyan">0.0 m/s · 60 FPS</span></div>
       <div class="m-row"><span>EKF Sigma (Uncert.)</span><span id="mEkf" class="val-green">±0.45 m</span></div>
       <div class="m-row"><span>Learned Steer Polarity</span><span id="mPol" class="val-cyan">+1.00 (Normal)</span></div>
@@ -304,10 +317,10 @@
 </div>
 
 <script type="module">
-import { SimWorld } from "./sim_engine.js";
-import { WebGL3DView } from "./webgl_view.js";
-import { WebSerialBridge } from "./webserial_hil.js";
-import { OSM_PRESETS, geocodeLocation, fetchOsmRegion } from "./osm_map.js";
+import { SimWorld } from "./sim_engine.js?v=12";
+import { WebGL3DView } from "./webgl_view.js?v=12";
+import { WebSerialBridge } from "./webserial_hil.js?v=12";
+import { OSM_PRESETS, geocodeLocation, fetchOsmRegion } from "./osm_map.js?v=12";
 
 const world = new SimWorld();
 const glCanvas = document.getElementById("glCanvas");
@@ -392,7 +405,8 @@ async function loadLiveCity(lat, lon, label, activeBtn = null) {
     if (activeBtn) activeBtn.className = "active";
     syncFaultButtons();
     view3d.camDist = 64.0;
-    mapStatusEl.textContent = `LIVE OSM: ${region.label} · ${region.edges.length} roads · ${region.buildings.length} bldgs`;
+    const aiTag = region.overtureBldgCount > 0 ? `+${region.overtureBldgCount} AI` : "";
+    mapStatusEl.textContent = `HYBRID 3D: ${region.label} · ${region.edges.length} roads · ${region.osmBldgCount}${aiTag} bldgs`;
     mapStatusEl.style.color = "#2ee58a";
   } catch (err) {
     mapStatusEl.textContent = `OSM Error: ${err.message}`;
@@ -444,6 +458,21 @@ document.getElementById("btnUturn").onclick = (e) => {
 document.getElementById("btnReset").onclick = () => {
   world.resetMission(world.preset);
   syncFaultButtons();
+};
+
+const btnSat = document.getElementById("btnSat");
+const baseModes = [
+  { id: "vector", label: "Base: Vector Urban", cls: "active" },
+  { id: "sat",    label: "Base: Satellite",    cls: "active-warn" },
+  { id: "cad",    label: "Base: Clean CAD",    cls: "" }
+];
+let baseIdx = 0;
+btnSat.onclick = () => {
+  baseIdx = (baseIdx + 1) % baseModes.length;
+  const m = baseModes[baseIdx];
+  view3d.setBaseMapMode(m.id);
+  btnSat.textContent = m.label;
+  btnSat.className = m.cls;
 };
 
 const fSteer = document.getElementById("fSteer");
@@ -504,11 +533,18 @@ function tick(now) {
     steer: (keys.has("d") || keys.has("arrowright") ? 0.5 : 0) - (keys.has("a") || keys.has("arrowleft") ? 0.5 : 0)
   };
 
-  world.step(1 / 60, man, serial.connected ? serial.externalCmd : null);
-  if (serial.connected && (frameCounter % 2 === 0)) serial.sendTelemetry(world);
-  view3d.render(world);
+  try {
+    world.step(1 / 60, man, serial.connected ? serial.externalCmd : null);
+    if (serial.connected && (frameCounter % 2 === 0)) serial.sendTelemetry(world);
+    view3d.render(world);
+  } catch (err) {
+    console.error(err);
+    mapStatusEl.textContent = `Render error: ${err.message}`;
+    mapStatusEl.style.color = "#ff4769";
+  }
 
   if (frameCounter % 3 === 0) {
+    document.getElementById("mStreet").textContent = world.currentStreet || "Urban Road";
     document.getElementById("mSpeed").textContent = `${world.car.v.toFixed(1)} m/s · ${displayFps.toFixed(0)} FPS`;
     document.getElementById("mEkf").textContent = `±${world.ekf.sigma.toFixed(2)} m`;
     const polEl = document.getElementById("mPol");

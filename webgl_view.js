@@ -1,433 +1,740 @@
 // ============================================================================
-// WebHIL Studio - Zero-Dependency 3D WebGL2 Renderer (Grid + Live OSM 3D City)
-// Features static VBO city caching, ear-clipped polygon building extrusion,
-// wide 3D OSM road ribbons, 360-deg LiDAR rays, A* ribbon & EKF ring.
+// WebHIL Studio - Three.js PBR 3D Digital Twin Renderer
+// Features:
+// - Real Esri World Imagery Satellite Tiles locked mathematically to OSM ENU
+// - Chaikin spline-smoothed continuous Miter/Bevel OSM roads (zero tears)
+// - Merged PBR 3D extruded buildings with procedural architectural glass facades
+//   and 2048x2048 directional soft shadow maps
+// - Detailed 4-wheel steering Autonomous EV + spinning roof LiDAR puck
+// - Selective UnrealBloomPass glow on 360-deg LiDAR, A* route & car optics
 // ============================================================================
 
-const VS_SRC = `#version 300 es
-layout(location=0) in vec3 aPos;
-layout(location=1) in vec3 aCol;
-uniform mat4 uMVP;
-out vec3 vCol;
-void main() {
-    vCol = aCol;
-    gl_Position = uMVP * vec4(aPos, 1.0);
-}`;
+import * as THREE from "three";
+import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
+import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
+import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
+import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
+import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
+import { latLonToENU } from "./osm_map.js?v=12";
 
-const FS_SRC = `#version 300 es
-precision highp float;
-in vec3 vCol;
-out vec4 fragColor;
-void main() {
-    fragColor = vec4(vCol, 1.0);
-}`;
+const satTexCache = new Map();
 
-function mat4Perspective(fovRad, aspect, near, far) {
-    const f = 1.0 / Math.tan(fovRad * 0.5);
-    const nf = 1.0 / (near - far);
-    return new Float32Array([
-        f / aspect, 0, 0, 0,
-        0, f, 0, 0,
-        0, 0, (far + near) * nf, -1,
-        0, 0, 2 * far * near * nf, 0
-    ]);
+function lon2tileX(lon, z) {
+    return Math.floor(((lon + 180) / 360) * (1 << z));
+}
+function lat2tileY(lat, z) {
+    const r = (lat * Math.PI) / 180;
+    return Math.floor(((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2) * (1 << z));
+}
+function tileX2lon(tx, z) {
+    return (tx / (1 << z)) * 360 - 180;
+}
+function tileY2lat(ty, z) {
+    const n = Math.PI - (2 * Math.PI * ty) / (1 << z);
+    return (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
 }
 
-function mat4LookAt(eye, target, up) {
-    let zx = eye[0] - target[0], zy = eye[1] - target[1], zz = eye[2] - target[2];
-    let zl = 1 / Math.hypot(zx, zy, zz); zx *= zl; zy *= zl; zz *= zl;
-    let xx = up[1] * zz - up[2] * zy, xy = up[2] * zx - up[0] * zz, xz = up[0] * zy - up[1] * zx;
-    let xl = 1 / Math.hypot(xx, xy, xz); xx *= xl; xy *= xl; xz *= xl;
-    let yx = zy * xz - zz * xy, yy = zz * xx - zx * xz, yz = zx * xy - zy * xx;
-    return new Float32Array([
-        xx, yx, zx, 0,
-        xy, yy, zy, 0,
-        xz, yz, zz, 0,
-        -(xx * eye[0] + xy * eye[1] + xz * eye[2]),
-        -(yx * eye[0] + yy * eye[1] + yz * eye[2]),
-        -(zx * eye[0] + zy * eye[1] + zz * eye[2]),
-        1
-    ]);
-}
+function makeFacadeTexture() {
+    const c = document.createElement("canvas");
+    c.width = 512; c.height = 512;
+    const ctx = c.getContext("2d");
+    ctx.fillStyle = "#161f2e";
+    ctx.fillRect(0, 0, 512, 512);
 
-function mat4Mul(a, b) {
-    const o = new Float32Array(16);
-    for (let r = 0; r < 4; r++) {
-        for (let c = 0; c < 4; c++) {
-            o[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
+    const cols = 10, rows = 14;
+    const cw = 512 / cols, rh = 512 / rows;
+    for (let r = 0; r < rows; r++) {
+        // Slim concrete floor slab band
+        ctx.fillStyle = "#222e42";
+        ctx.fillRect(0, r * rh, 512, 4);
+        for (let k = 0; k < cols; k++) {
+            const h = Math.abs(Math.sin((r + 1) * 23.7 + (k + 1) * 53.3));
+            ctx.fillStyle = h > 0.82 ? "#5e8bb3" : (h > 0.48 ? "#223954" : "#121b29");
+            ctx.fillRect(k * cw + 6, r * rh + 7, cw - 12, rh - 11);
         }
     }
-    return o;
+    const tex = new THREE.CanvasTexture(c);
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.anisotropy = 4;
+    return tex;
 }
 
-// Simple 2D ear-clipping triangulator for concave/convex OSM building footprints
-function triangulatePoly2D(pts) {
-    if (pts.length < 3) return [];
-    let area = 0;
-    for (let i = 0; i < pts.length; i++) {
-        const a = pts[i], b = pts[(i + 1) % pts.length];
-        area += a.x * b.z - b.x * a.z;
+/**
+ * Chaikin corner-smoothing keeping junction endpoints locked exact.
+ */
+function smoothPolyline(pts) {
+    if (pts.length <= 2) return pts;
+    const out = [pts[0]];
+    for (let i = 0; i < pts.length - 1; i++) {
+        const a = pts[i], b = pts[i + 1];
+        if (i > 0) out.push({ x: 0.75 * a.x + 0.25 * b.x, z: 0.75 * a.z + 0.25 * b.z });
+        if (i < pts.length - 2) out.push({ x: 0.25 * a.x + 0.75 * b.x, z: 0.25 * a.z + 0.75 * b.z });
     }
-    const ordered = area >= 0 ? pts.slice() : pts.slice().reverse();
-    const idxs = ordered.map((_, i) => i);
-    const tris = [];
+    out.push(pts[pts.length - 1]);
+    return out;
+}
 
-    const pointInTri = (p, a, b, c) => {
-        const s1 = (p.x - b.x) * (a.z - b.z) - (a.x - b.x) * (p.z - b.z);
-        const s2 = (p.x - c.x) * (b.z - c.z) - (b.x - c.x) * (p.z - c.z);
-        const s3 = (p.x - a.x) * (c.z - a.z) - (c.x - a.x) * (p.z - a.z);
-        return (s1 >= 0 && s2 >= 0 && s3 >= 0) || (s1 <= 0 && s2 <= 0 && s3 <= 0);
+/**
+ * Builds a single zero-tear mitered ribbon BufferGeometry from polyline pts.
+ */
+function buildMiterRibbonGeom(pts, hw, y = 0.02) {
+    if (pts.length < 2) return null;
+    const pos = [];
+    const norm = [];
+    const uv = [];
+    const leftPts = [];
+    const rightPts = [];
+    let accLen = 0;
+    const lens = [0];
+
+    for (let i = 0; i < pts.length; i++) {
+        if (i > 0) {
+            accLen += Math.hypot(pts[i].x - pts[i - 1].x, pts[i].z - pts[i - 1].z);
+            lens.push(accLen);
+        }
+        let tx = 0, tz = 0;
+        if (i === 0) {
+            tx = pts[1].x - pts[0].x; tz = pts[1].z - pts[0].z;
+        } else if (i === pts.length - 1) {
+            tx = pts[i].x - pts[i - 1].x; tz = pts[i].z - pts[i - 1].z;
+        } else {
+            const dx1 = pts[i].x - pts[i - 1].x, dz1 = pts[i].z - pts[i - 1].z;
+            const l1 = Math.hypot(dx1, dz1) || 1;
+            const dx2 = pts[i + 1].x - pts[i].x, dz2 = pts[i + 1].z - pts[i].z;
+            const l2 = Math.hypot(dx2, dz2) || 1;
+            tx = dx1 / l1 + dx2 / l2;
+            tz = dz1 / l1 + dz2 / l2;
+            if (Math.hypot(tx, tz) < 0.05) { tx = dx2 / l2; tz = dz2 / l2; }
+        }
+        const tl = Math.hypot(tx, tz) || 1;
+        tx /= tl; tz /= tl;
+        const nx = -tz, nz = tx;
+
+        let miter = hw;
+        if (i > 0 && i < pts.length - 1) {
+            const dx1 = pts[i].x - pts[i - 1].x, dz1 = pts[i].z - pts[i - 1].z;
+            const l1 = Math.hypot(dx1, dz1) || 1;
+            const sx = -dz1 / l1, sz = dx1 / l1;
+            const dot = nx * sx + nz * sz;
+            miter = hw / Math.max(0.55, Math.abs(dot));
+            miter = Math.min(hw * 1.65, miter);
+        }
+        leftPts.push({ x: pts[i].x + nx * miter, z: pts[i].z + nz * miter });
+        rightPts.push({ x: pts[i].x - nx * miter, z: pts[i].z - nz * miter });
+    }
+
+    const pushV = (x, vy, z, u, v) => {
+        pos.push(x, vy, z);
+        norm.push(0, 1, 0);
+        uv.push(u, v);
     };
 
-    let guard = 0;
-    while (idxs.length > 3 && guard++ < 512) {
-        let clipped = false;
-        for (let i = 0; i < idxs.length; i++) {
-            const i0 = idxs[(i - 1 + idxs.length) % idxs.length];
-            const i1 = idxs[i];
-            const i2 = idxs[(i + 1) % idxs.length];
-            const a = ordered[i0], b = ordered[i1], c = ordered[i2];
-            const cross = (b.x - a.x) * (c.z - a.z) - (b.z - a.z) * (c.x - a.x);
-            if (cross <= 1e-6) continue;
-            let ear = true;
-            for (let k = 0; k < idxs.length; k++) {
-                const ik = idxs[k];
-                if (ik === i0 || ik === i1 || ik === i2) continue;
-                if (pointInTri(ordered[ik], a, b, c)) { ear = false; break; }
-            }
-            if (ear) {
-                tris.push([a, b, c]);
-                idxs.splice(i, 1);
-                clipped = true;
-                break;
-            }
-        }
-        if (!clipped) break;
+    for (let i = 0; i < pts.length - 1; i++) {
+        const l0 = leftPts[i], r0 = rightPts[i];
+        const l1 = leftPts[i + 1], r1 = rightPts[i + 1];
+        const u0 = lens[i] * 0.1, u1 = lens[i + 1] * 0.1;
+        // Upward (+Y) CCW winding so front-face culling renders cleanly!
+        pushV(l0.x, y, l0.z, 0, u0);
+        pushV(l1.x, y, l1.z, 0, u1);
+        pushV(r1.x, y, r1.z, 1, u1);
+        pushV(l0.x, y, l0.z, 0, u0);
+        pushV(r1.x, y, r1.z, 1, u1);
+        pushV(r0.x, y, r0.z, 1, u0);
     }
-    if (idxs.length === 3) {
-        tris.push([ordered[idxs[0]], ordered[idxs[1]], ordered[idxs[2]]]);
-    }
-    return tris;
+
+    const g = new THREE.BufferGeometry();
+    g.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+    g.setAttribute("normal", new THREE.Float32BufferAttribute(norm, 3));
+    g.setAttribute("uv", new THREE.Float32BufferAttribute(uv, 2));
+    return g;
 }
 
 export class WebGL3DView {
     constructor(canvas) {
         this.canvas = canvas;
-        const gl = canvas.getContext("webgl2", { antialias: true });
-        if (!gl) throw new Error("WebGL2 unavailable");
-        this.gl = gl;
+        this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: "high-performance" });
+        this.renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
+        this.renderer.shadowMap.enabled = true;
+        this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+        this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+        this.renderer.toneMappingExposure = 1.1;
 
-        const comp = (type, src) => {
-            const s = gl.createShader(type);
-            gl.shaderSource(s, src);
-            gl.compileShader(s);
-            if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
-            return s;
-        };
-        const prog = gl.createProgram();
-        gl.attachShader(prog, comp(gl.VERTEX_SHADER, VS_SRC));
-        gl.attachShader(prog, comp(gl.FRAGMENT_SHADER, FS_SRC));
-        gl.linkProgram(prog);
-        this.prog = prog;
-        this.uMVP = gl.getUniformLocation(prog, "uMVP");
+        this.scene = new THREE.Scene();
+        this.scene.background = new THREE.Color(0x070b12);
+        this.scene.fog = new THREE.FogExp2(0x070b12, 0.0042);
 
-        this.vao = gl.createVertexArray();
-        this.vbo = gl.createBuffer();
-        this.staticTriVbo = gl.createBuffer();
-        this.staticLineVbo = gl.createBuffer();
-        this.staticTriCount = 0;
-        this.staticLineCount = 0;
-        this.cachedMapVersion = -1;
-
+        this.camera = new THREE.PerspectiveCamera(48, 16 / 9, 0.5, 650);
         this.camYaw = 0.72;
-        this.camPitch = 0.65;
-        this.camDist = 48.0;
-        this.lastMVP = null;
+        this.camPitch = 0.58;
+        this.camDist = 44.0;
+        this.baseMapMode = "vector"; // "vector" (Clean OSM Parks/Water/Footways) | "sat" (Esri Z=18) | "cad" (Grid)
+
+        // Ambient hemisphere + Soft Shadow Sun Light
+        this.hemi = new THREE.HemisphereLight(0xa5cdf8, 0x1e293b, 1.15);
+        this.scene.add(this.hemi);
+
+        this.sun = new THREE.DirectionalLight(0xfff1dc, 2.15);
+        this.sun.castShadow = true;
+        this.sun.shadow.mapSize.set(2048, 2048);
+        this.sun.shadow.camera.near = 10;
+        this.sun.shadow.camera.far = 360;
+        const d = 105;
+        this.sun.shadow.camera.left = -d;
+        this.sun.shadow.camera.right = d;
+        this.sun.shadow.camera.top = d;
+        this.sun.shadow.camera.bottom = -d;
+        this.sun.shadow.bias = -0.0005;
+        this.scene.add(this.sun);
+        this.scene.add(this.sun.target);
+
+        // Groups
+        this.satGroup = new THREE.Group();
+        this.staticGroup = new THREE.Group();
+        this.dynObsGroup = new THREE.Group();
+        this.scene.add(this.satGroup, this.staticGroup, this.dynObsGroup);
+
+        // Shared Materials
+        this.facadeTex = makeFacadeTexture();
+        this.roofMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.78, metalness: 0.15 });
+        this.wallMat = new THREE.MeshStandardMaterial({
+            color: 0xb8cde8, map: this.facadeTex, roughness: 0.48, metalness: 0.25
+        });
+        this.curbMat = new THREE.MeshStandardMaterial({
+            color: 0x264b6e, roughness: 0.85, metalness: 0.05, depthWrite: false, side: THREE.DoubleSide
+        });
+        this.asphaltMat = new THREE.MeshStandardMaterial({
+            color: 0x161e2b, roughness: 0.84, metalness: 0.08, depthWrite: false, side: THREE.DoubleSide
+        });
+        this.dashMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.65, depthWrite: false, side: THREE.DoubleSide });
+        this.footMat = new THREE.MeshStandardMaterial({ color: 0x1a2638, roughness: 0.9, depthWrite: false, side: THREE.DoubleSide });
+        this.greenMat = new THREE.MeshStandardMaterial({ color: 0x0f2620, roughness: 0.95, depthWrite: false, side: THREE.DoubleSide });
+        this.waterMat = new THREE.MeshStandardMaterial({ color: 0x0b223d, roughness: 0.35, metalness: 0.25, depthWrite: false, side: THREE.DoubleSide });
+        this.plazaMat = new THREE.MeshStandardMaterial({ color: 0x101724, roughness: 0.92, depthWrite: false, side: THREE.DoubleSide });
+        this.crateMat = new THREE.MeshStandardMaterial({
+            color: 0xf97316, emissive: 0x7c2d12, emissiveIntensity: 0.45, roughness: 0.45
+        });
+
+        this._buildCarModel();
+        this._buildDynamicLines();
+
+        this.texLoader = new THREE.TextureLoader();
+        this.texLoader.setCrossOrigin("anonymous");
+        this.cachedMapVersion = -1;
+        this.cachedSatKey = "";
+        this.lastW = 0; this.lastH = 0;
+
+        // Postprocessing UnrealBloom
+        this.composer = null;
+        this.bloomPass = null;
+        try {
+            const w = canvas.clientWidth || 1280, h = canvas.clientHeight || 720;
+            this.composer = new EffectComposer(this.renderer);
+            this.composer.addPass(new RenderPass(this.scene, this.camera));
+            this.bloomPass = new UnrealBloomPass(new THREE.Vector2(w, h), 0.34, 0.42, 0.78);
+            this.composer.addPass(this.bloomPass);
+            this.composer.addPass(new OutputPass());
+        } catch {
+            this.composer = null;
+        }
     }
 
-    pushBox(arr, cx, cy, cz, sx, sy, sz, colTop, colSide) {
-        const x0 = cx - sx * 0.5, x1 = cx + sx * 0.5;
-        const y0 = cy, y1 = cy + sy;
-        const z0 = cz - sz * 0.5, z1 = cz + sz * 0.5;
-        const tri = (a, b, c, col) => {
-            arr.push(a[0], a[1], a[2], col[0], col[1], col[2],
-                     b[0], b[1], b[2], col[0], col[1], col[2],
-                     c[0], c[1], c[2], col[0], col[1], col[2]);
-        };
-        const quad = (p0, p1, p2, p3, col) => { tri(p0, p1, p2, col); tri(p0, p2, p3, col); };
-        quad([x0, y1, z0], [x1, y1, z0], [x1, y1, z1], [x0, y1, z1], colTop);
-        quad([x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1], colSide);
-        quad([x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0], colSide);
-        quad([x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0], [colSide[0]*0.8, colSide[1]*0.8, colSide[2]*0.85]);
-        quad([x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [colSide[0]*0.8, colSide[1]*0.8, colSide[2]*0.85]);
-    }
+    _buildCarModel() {
+        this.carGroup = new THREE.Group();
+        const bodyMat = new THREE.MeshStandardMaterial({
+            color: 0x22e3d0, roughness: 0.28, metalness: 0.65
+        });
+        this.carBodyMat = bodyMat;
+        const cabinMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.12, metalness: 0.85 });
+        const wheelMat = new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.82 });
+        const headMat = new THREE.MeshBasicMaterial({ color: 0xe0f2fe });
+        const tailMat = new THREE.MeshBasicMaterial({ color: 0xff2a55 });
 
-    pushPolyBuilding(tris, lines, b) {
-        const h = b.h;
-        const pts = b.pts;
-        const roofCol = [0.17, 0.23, 0.34];
-        const edgeCol = [0.22, 0.45, 0.68];
+        // Main aerodynamic lower body
+        const chassis = new THREE.Mesh(new THREE.BoxGeometry(3.4, 0.56, 1.72), bodyMat);
+        chassis.position.set(0, 0.54, 0);
+        chassis.castShadow = true;
+        this.carGroup.add(chassis);
 
-        const roofTris = triangulatePoly2D(pts);
-        for (const [a, c0, c1] of roofTris) {
-            tris.push(
-                a.x, h, a.z, roofCol[0], roofCol[1], roofCol[2],
-                c0.x, h, c0.z, roofCol[0], roofCol[1], roofCol[2],
-                c1.x, h, c1.z, roofCol[0], roofCol[1], roofCol[2]
-            );
+        // Hood accent & Glass cabin
+        const cabin = new THREE.Mesh(new THREE.BoxGeometry(1.75, 0.48, 1.38), cabinMat);
+        cabin.position.set(-0.22, 1.02, 0);
+        cabin.castShadow = true;
+        this.carGroup.add(cabin);
+
+        // Spinning 360° Roof LiDAR Puck
+        this.lidarTurret = new THREE.Group();
+        this.lidarTurret.position.set(-0.15, 1.34, 0);
+        const puck = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.26, 0.18, 16), cabinMat);
+        const ring = new THREE.Mesh(
+            new THREE.CylinderGeometry(0.255, 0.255, 0.05, 16),
+            new THREE.MeshBasicMaterial({ color: 0xff2b5e })
+        );
+        ring.position.y = 0.02;
+        this.lidarTurret.add(puck, ring);
+        this.carGroup.add(this.lidarTurret);
+
+        // Headlights + Taillights
+        for (const sz of [-0.56, 0.56]) {
+            const hl = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.16, 0.34), headMat);
+            hl.position.set(1.71, 0.58, sz);
+            const tl = new THREE.Mesh(new THREE.BoxGeometry(0.10, 0.16, 0.36), tailMat);
+            tl.position.set(-1.71, 0.58, sz);
+            this.carGroup.add(hl, tl);
         }
 
-        for (let i = 0; i < pts.length; i++) {
-            const p0 = pts[i], p1 = pts[(i + 1) % pts.length];
-            const dx = p1.x - p0.x, dz = p1.z - p0.z;
-            const l = Math.hypot(dx, dz) || 1;
-            const shade = 0.72 + 0.28 * Math.abs(dx / l);
-            const wc = [0.10 * shade, 0.14 * shade, 0.22 * shade];
-            tris.push(
-                p0.x, 0, p0.z, wc[0], wc[1], wc[2],
-                p1.x, 0, p1.z, wc[0], wc[1], wc[2],
-                p1.x, h, p1.z, wc[0], wc[1], wc[2],
-                p0.x, 0, p0.z, wc[0], wc[1], wc[2],
-                p1.x, h, p1.z, wc[0], wc[1], wc[2],
-                p0.x, h, p0.z, wc[0], wc[1], wc[2]
-            );
-            this.pushLine(lines, p0.x, h + 0.03, p0.z, p1.x, h + 0.03, p1.z, edgeCol);
+        // 4 Real Wheels (front 2 pivot with steering!)
+        this.wheels = [];
+        const wheelGeo = new THREE.CylinderGeometry(0.36, 0.36, 0.26, 16);
+        wheelGeo.rotateX(Math.PI * 0.5);
+        const wheelSpecs = [
+            { x: 1.08, z: -0.88, front: true },
+            { x: 1.08, z:  0.88, front: true },
+            { x: -1.08, z: -0.88, front: false },
+            { x: -1.08, z:  0.88, front: false }
+        ];
+        for (const ws of wheelSpecs) {
+            const pivot = new THREE.Group();
+            pivot.position.set(ws.x, 0.36, ws.z);
+            const mesh = new THREE.Mesh(wheelGeo, wheelMat);
+            mesh.castShadow = true;
+            pivot.add(mesh);
+            this.carGroup.add(pivot);
+            this.wheels.push({ pivot, mesh, front: ws.front });
         }
+        this.scene.add(this.carGroup);
     }
 
-    pushLine(lines, x0, y0, z0, x1, y1, z1, col) {
-        lines.push(x0, y0, z0, col[0], col[1], col[2], x1, y1, z1, col[0], col[1], col[2]);
+    _buildDynamicLines() {
+        // Preallocated BufferGeometries for LiDAR rays, A* ribbon, EKF ellipse, Goal beacon
+        this.lidarPos = new Float32Array(72 * 6);
+        this.lidarCols = new Float32Array(72 * 6);
+        const lGeo = new THREE.BufferGeometry();
+        lGeo.setAttribute("position", new THREE.BufferAttribute(this.lidarPos, 3));
+        lGeo.setAttribute("color", new THREE.BufferAttribute(this.lidarCols, 3));
+        this.lidarLines = new THREE.LineSegments(
+            lGeo,
+            new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.72 })
+        );
+        this.lidarLines.frustumCulled = false;
+        this.scene.add(this.lidarLines);
+
+        // EKF Circle
+        const ekfPts = [];
+        for (let i = 0; i <= 32; i++) {
+            const a = (i * Math.PI * 2) / 32;
+            ekfPts.push(new THREE.Vector3(Math.cos(a), 0.14, Math.sin(a)));
+        }
+        this.ekfMat = new THREE.LineBasicMaterial({ color: 0x38bdf8 });
+        this.ekfRing = new THREE.Line(new THREE.BufferGeometry().setFromPoints(ekfPts), this.ekfMat);
+        this.scene.add(this.ekfRing);
+
+        // Glowing Target Beacon
+        this.goalGroup = new THREE.Group();
+        const gRing = new THREE.Mesh(
+            new THREE.RingGeometry(1.9, 2.35, 32),
+            new THREE.MeshBasicMaterial({ color: 0x10b981, side: THREE.DoubleSide })
+        );
+        gRing.rotation.x = -Math.PI * 0.5;
+        gRing.position.y = 0.09;
+        const gBeam = new THREE.Mesh(
+            new THREE.CylinderGeometry(0.10, 0.25, 9.0, 12),
+            new THREE.MeshBasicMaterial({ color: 0x34d399, transparent: true, opacity: 0.65 })
+        );
+        gBeam.position.y = 4.5;
+        this.goalGroup.add(gRing, gBeam);
+        this.scene.add(this.goalGroup);
+
+        // Preallocated A* Path Line (setDrawRange avoids BufferAttribute resizing crash!)
+        this.maxPathPts = 512;
+        this.pathPos = new Float32Array(this.maxPathPts * 3);
+        this.pathGeom = new THREE.BufferGeometry();
+        this.pathGeom.setAttribute("position", new THREE.BufferAttribute(this.pathPos, 3));
+        this.pathGeom.setDrawRange(0, 0);
+        this.pathLine = new THREE.Line(
+            this.pathGeom,
+            new THREE.LineBasicMaterial({ color: 0x22e3d0 })
+        );
+        this.pathLine.frustumCulled = false;
+        this.scene.add(this.pathLine);
+    }
+
+    setBaseMapMode(mode) {
+        this.baseMapMode = mode;
+        this.cachedSatKey = "";
+        this.cachedMapVersion = -1; // Rebuild tiles & ground cleanliness next frame
+    }
+
+    _updateSatelliteTiles(world) {
+        if (world.mapMode !== "osm" || !world.osmRegion || this.baseMapMode !== "sat") {
+            this.satGroup.clear();
+            this.cachedSatKey = "";
+            return;
+        }
+        const { lat, lon } = world.osmRegion;
+        const key = `sat:${lat.toFixed(4)},${lon.toFixed(4)}`;
+        if (this.cachedSatKey === key) return;
+        this.cachedSatKey = key;
+        this.satGroup.clear();
+
+        // Pure Esri World Imagery Z=18 (5x5 grid = ~575m real HD aerial imagery, zero API-key watermark)
+        const Z = 18;
+        const span = 2;
+        const cx = lon2tileX(lon, Z);
+        const cy = lat2tileY(lat, Z);
+
+        for (let dx = -span; dx <= span; dx++) {
+            for (let dy = -span; dy <= span; dy++) {
+                const tx = cx + dx, ty = cy + dy;
+                const latN = tileY2lat(ty, Z), lonW = tileX2lon(tx, Z);
+                const latS = tileY2lat(ty + 1, Z), lonE = tileX2lon(tx + 1, Z);
+                const pNW = latLonToENU(latN, lonW, lat, lon);
+                const pSE = latLonToENU(latS, lonE, lat, lon);
+                const tw = Math.abs(pSE.x - pNW.x);
+                const th = Math.abs(pSE.z - pNW.z);
+
+                const url = `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${Z}/${ty}/${tx}`;
+                let tex = satTexCache.get(url);
+                if (!tex) {
+                    tex = this.texLoader.load(url);
+                    tex.colorSpace = THREE.SRGBColorSpace;
+                    tex.anisotropy = 4;
+                    satTexCache.set(url, tex);
+                }
+                const tileMesh = new THREE.Mesh(
+                    new THREE.PlaneGeometry(tw, th),
+                    new THREE.MeshStandardMaterial({
+                        map: tex,
+                        color: 0xb4c8de,
+                        roughness: 0.92,
+                        metalness: 0.04
+                    })
+                );
+                tileMesh.rotation.x = -Math.PI * 0.5;
+                tileMesh.position.set((pNW.x + pSE.x) * 0.5, -0.02, (pNW.z + pSE.z) * 0.5);
+                tileMesh.receiveShadow = true;
+                this.satGroup.add(tileMesh);
+            }
+        }
+        this.satGroup.visible = true;
     }
 
     rebuildStaticCache(world) {
-        const tris = [];
-        const lines = [];
-        const bound = world.mapMode === "osm" ? 240 : 48;
+        this.staticGroup.clear();
+        const bound = world.mapMode === "osm" ? 310 : 48;
 
-        this.pushBox(tris, 0, -0.35, 0, bound * 2, 0.35, bound * 2, [0.048, 0.064, 0.095], [0.035, 0.045, 0.072]);
+        // Ground shadow receiver slab
+        const ground = new THREE.Mesh(
+            new THREE.PlaneGeometry(bound * 2.5, bound * 2.5),
+            new THREE.MeshStandardMaterial({ color: 0x090e17, roughness: 0.95 })
+        );
+        ground.rotation.x = -Math.PI * 0.5;
+        ground.position.y = -0.06;
+        ground.receiveShadow = true;
+        this.staticGroup.add(ground);
 
-        const step = world.mapMode === "osm" ? 20 : 4;
-        for (let g = -bound; g <= bound; g += step) {
-            this.pushLine(lines, g, 0.015, -bound, g, 0.015, bound, [0.085, 0.13, 0.21]);
-            this.pushLine(lines, -bound, 0.015, g, bound, 0.015, g, [0.085, 0.13, 0.21]);
+        // Only draw CAD wireframe grid in Synthetic mode or explicit Clean CAD mode (never cut across real maps!)
+        if (world.mapMode !== "osm" || this.baseMapMode === "cad") {
+            const grid = new THREE.GridHelper(bound * 2, world.mapMode === "osm" ? 28 : 24, 0x28507d, 0x16253c);
+            grid.position.y = -0.03;
+            this.staticGroup.add(grid);
         }
 
-        if (world.mapMode === "osm") {
-            // Render real OpenStreetMap road ribbons + lane markings
-            for (const e of world.roadEdges) {
-                const dx = e.x2 - e.x1, dz = e.z2 - e.z1;
-                const len = Math.hypot(dx, dz);
-                if (len < 0.2) continue;
-                const nx = -dz / len, nz = dx / len;
-                const hw = Math.min(8.0, Math.max(2.6, e.width * 0.42));
-                const roadY = 0.03;
-                const roadCol = e.struct === "BRIDGE" ? [0.16, 0.20, 0.28] : [0.095, 0.125, 0.175];
+        this._updateSatelliteTiles(world);
 
-                const p0 = [e.x1 + nx * hw, roadY, e.z1 + nz * hw];
-                const p1 = [e.x1 - nx * hw, roadY, e.z1 - nz * hw];
-                const p2 = [e.x2 - nx * hw, roadY, e.z2 - nz * hw];
-                const p3 = [e.x2 + nx * hw, roadY, e.z2 + nz * hw];
-                tris.push(
-                    p0[0], p0[1], p0[2], roadCol[0], roadCol[1], roadCol[2],
-                    p1[0], p1[1], p1[2], roadCol[0], roadCol[1], roadCol[2],
-                    p2[0], p2[1], p2[2], roadCol[0], roadCol[1], roadCol[2],
-                    p0[0], p0[1], p0[2], roadCol[0], roadCol[1], roadCol[2],
-                    p2[0], p2[1], p2[2], roadCol[0], roadCol[1], roadCol[2],
-                    p3[0], p3[1], p3[2], roadCol[0], roadCol[1], roadCol[2]
-                );
-                const lc = e.struct === "BRIDGE" ? [0.95, 0.65, 0.25] : [0.18, 0.48, 0.68];
-                this.pushLine(lines, e.x1, 0.055, e.z1, e.x2, 0.055, e.z2, lc);
+        // 0. Vector Landuse Zones (Water, Parks, Campus Plazas) & Footways from OSM
+        if (world.mapMode === "osm" && world.osmRegion && this.baseMapMode === "vector") {
+            const landBuckets = { plaza: [], green: [], water: [] };
+            for (const lp of (world.osmRegion.landPolygons || [])) {
+                const shp = new THREE.Shape();
+                shp.moveTo(lp.pts[0].x, -lp.pts[0].z);
+                for (let i = 1; i < lp.pts.length; i++) shp.lineTo(lp.pts[i].x, -lp.pts[i].z);
+                shp.closePath();
+                const g = new THREE.ShapeGeometry(shp);
+                g.rotateX(-Math.PI * 0.5);
+                const y = lp.kind === "water" ? -0.004 : (lp.kind === "green" ? -0.006 : -0.008);
+                g.translate(0, y, 0);
+                landBuckets[lp.kind].push(g.toNonIndexed());
             }
-            for (const b of world.buildings) {
-                if (b.pts) this.pushPolyBuilding(tris, lines, b);
+            if (landBuckets.plaza.length > 0) {
+                const m = new THREE.Mesh(mergeGeometries(landBuckets.plaza, false), this.plazaMat);
+                m.receiveShadow = true; this.staticGroup.add(m);
+            }
+            if (landBuckets.green.length > 0) {
+                const m = new THREE.Mesh(mergeGeometries(landBuckets.green, false), this.greenMat);
+                m.receiveShadow = true; this.staticGroup.add(m);
+            }
+            if (landBuckets.water.length > 0) {
+                const m = new THREE.Mesh(mergeGeometries(landBuckets.water, false), this.waterMat);
+                m.receiveShadow = true; this.staticGroup.add(m);
+            }
+            const footGeoms = [];
+            for (const fp of (world.osmRegion.footPolylines || [])) {
+                const fg = buildMiterRibbonGeom(fp, 0.9, 0.004);
+                if (fg) footGeoms.push(fg);
+            }
+            if (footGeoms.length > 0) {
+                const m = new THREE.Mesh(mergeGeometries(footGeoms, false), this.footMat);
+                m.receiveShadow = true; this.staticGroup.add(m);
+            }
+        }
+
+        // 1. Build Smooth Mitered Continuous Roads
+        const curbGeoms = [];
+        const roadGeoms = [];
+        const dashGeoms = [];
+
+        if (world.mapMode === "osm") {
+            const sortedPolys = (world.roadPolylines || []).slice().sort((a, b) => a.width - b.width);
+            const nodeJoints = new Map();
+
+            for (const poly of sortedPolys) {
+                const hw = Math.min(7.5, Math.max(2.5, poly.width * 0.40));
+                const sm = smoothPolyline(poly.pts);
+
+                const cg = buildMiterRibbonGeom(sm, hw + 0.42, 0.01);
+                if (cg) curbGeoms.push(cg);
+
+                const rg = buildMiterRibbonGeom(sm, hw, 0.02);
+                if (rg) roadGeoms.push(rg);
+
+                // Round intersection caps at polyline endpoints
+                for (const pt of [sm[0], sm[sm.length - 1]]) {
+                    const key = `${pt.x.toFixed(1)},${pt.z.toFixed(1)}`;
+                    const prev = nodeJoints.get(key);
+                    if (!prev || hw > prev.hw) nodeJoints.set(key, { x: pt.x, z: pt.z, hw });
+                }
+
+                // Crisp dashed lane centerpiece along interior segments
+                for (let i = 0; i < sm.length - 1; i++) {
+                    const a = sm[i], b = sm[i + 1];
+                    const dx = b.x - a.x, dz = b.z - a.z;
+                    const len = Math.hypot(dx, dz);
+                    if (len < 3.5) continue;
+                    const trim = Math.min(len * 0.25, hw * 0.55);
+                    const ux = dx / len, uz = dz / len;
+                    for (let t = trim; t + 2.2 < len - trim; t += 5.0) {
+                        const dg = buildMiterRibbonGeom([
+                            { x: a.x + ux * t, z: a.z + uz * t },
+                            { x: a.x + ux * (t + 2.2), z: a.z + uz * (t + 2.2) }
+                        ], 0.13, 0.035);
+                        if (dg) dashGeoms.push(dg);
+                    }
+                }
+            }
+
+            for (const j of nodeJoints.values()) {
+                const cc = new THREE.CircleGeometry(j.hw + 0.42, 16);
+                cc.rotateX(-Math.PI * 0.5);
+                cc.translate(j.x, 0.01, j.z);
+                curbGeoms.push(cc.toNonIndexed());
+
+                const rc = new THREE.CircleGeometry(j.hw, 16);
+                rc.rotateX(-Math.PI * 0.5);
+                rc.translate(j.x, 0.02, j.z);
+                roadGeoms.push(rc.toNonIndexed());
             }
         } else {
             for (const r of world.roadGrid) {
-                this.pushLine(lines, r, 0.04, -44, r, 0.04, 44, [0.16, 0.45, 0.65]);
-                this.pushLine(lines, -44, 0.04, r, 44, 0.04, r, [0.16, 0.45, 0.65]);
-            }
-            for (const b of world.buildings) {
-                this.pushBox(tris, b.x, 0, b.z, b.w, b.h, b.d, [0.16, 0.22, 0.32], [0.10, 0.14, 0.22]);
-                const x0 = b.x - b.w * 0.5, x1 = b.x + b.w * 0.5;
-                const z0 = b.z - b.d * 0.5, z1 = b.z + b.d * 0.5;
-                const ec = [0.22, 0.42, 0.62];
-                this.pushLine(lines, x0, b.h + 0.02, z0, x1, b.h + 0.02, z0, ec);
-                this.pushLine(lines, x1, b.h + 0.02, z0, x1, b.h + 0.02, z1, ec);
-                this.pushLine(lines, x1, b.h + 0.02, z1, x0, b.h + 0.02, z1, ec);
-                this.pushLine(lines, x0, b.h + 0.02, z1, x0, b.h + 0.02, z0, ec);
+                const h1 = buildMiterRibbonGeom([{ x: r, z: -44 }, { x: r, z: 44 }], 4.6, 0.01);
+                const h2 = buildMiterRibbonGeom([{ x: -44, z: r }, { x: 44, z: r }], 4.6, 0.01);
+                const a1 = buildMiterRibbonGeom([{ x: r, z: -44 }, { x: r, z: 44 }], 4.2, 0.02);
+                const a2 = buildMiterRibbonGeom([{ x: -44, z: r }, { x: 44, z: r }], 4.2, 0.02);
+                if (h1) curbGeoms.push(h1); if (h2) curbGeoms.push(h2);
+                if (a1) roadGeoms.push(a1); if (a2) roadGeoms.push(a2);
             }
         }
 
-        const gl = this.gl;
-        const triArr = new Float32Array(tris);
-        gl.bindBuffer(gl.ARRAY_BUFFER, this.staticTriVbo);
-        gl.bufferData(gl.ARRAY_BUFFER, triArr, gl.STATIC_DRAW);
-        this.staticTriCount = triArr.length / 6;
+        if (curbGeoms.length > 0) {
+            const m = new THREE.Mesh(mergeGeometries(curbGeoms, false), this.curbMat);
+            m.renderOrder = 1;
+            this.staticGroup.add(m);
+        }
+        if (roadGeoms.length > 0) {
+            const m = new THREE.Mesh(mergeGeometries(roadGeoms, false), this.asphaltMat);
+            m.receiveShadow = true;
+            m.renderOrder = 2;
+            this.staticGroup.add(m);
+        }
+        if (dashGeoms.length > 0) {
+            const m = new THREE.Mesh(mergeGeometries(dashGeoms, false), this.dashMat);
+            m.renderOrder = 3;
+            this.staticGroup.add(m);
+        }
 
-        const lineArr = new Float32Array(lines);
-        gl.bindBuffer(gl.ARRAY_BUFFER, this.staticLineVbo);
-        gl.bufferData(gl.ARRAY_BUFFER, lineArr, gl.STATIC_DRAW);
-        this.staticLineCount = lineArr.length / 6;
+        // 2. Build Merged 3D Extruded Buildings (split roof & wall groups cleanly into 2 draw calls)
+        const roofGeoms = [];
+        const wallGeoms = [];
+        for (const b of world.buildings) {
+            let geom = null;
+            if (b.pts && b.pts.length >= 3) {
+                const shape = new THREE.Shape();
+                shape.moveTo(b.pts[0].x, -b.pts[0].z);
+                for (let i = 1; i < b.pts.length; i++) shape.lineTo(b.pts[i].x, -b.pts[i].z);
+                shape.closePath();
+                geom = new THREE.ExtrudeGeometry(shape, { depth: b.h, bevelEnabled: false });
+                geom.rotateX(-Math.PI * 0.5);
+            } else {
+                const w = b.w || 12, d = b.d || 12, h = b.h || 10;
+                const shape = new THREE.Shape();
+                shape.moveTo(b.x - w * 0.5, -(b.z - d * 0.5));
+                shape.lineTo(b.x + w * 0.5, -(b.z - d * 0.5));
+                shape.lineTo(b.x + w * 0.5, -(b.z + d * 0.5));
+                shape.lineTo(b.x - w * 0.5, -(b.z + d * 0.5));
+                shape.closePath();
+                geom = new THREE.ExtrudeGeometry(shape, { depth: h, bevelEnabled: false });
+                geom.rotateX(-Math.PI * 0.5);
+            }
+            if (!geom) continue;
+            const posAttr = geom.attributes.position;
+            const nrmAttr = geom.attributes.normal;
+            const uvAttr = geom.attributes.uv;
+            if (!posAttr || !nrmAttr || !uvAttr) continue;
+
+            for (const grp of geom.groups) {
+                const s = grp.start, e = s + grp.count;
+                const slice = new THREE.BufferGeometry();
+                slice.setAttribute("position", new THREE.Float32BufferAttribute(posAttr.array.slice(s * 3, e * 3), 3));
+                slice.setAttribute("normal", new THREE.Float32BufferAttribute(nrmAttr.array.slice(s * 3, e * 3), 3));
+                const uvs = uvAttr.array.slice(s * 2, e * 2);
+                if (grp.materialIndex === 1) {
+                    for (let k = 0; k < uvs.length; k += 2) {
+                        uvs[k] *= 0.045;
+                        uvs[k + 1] *= 0.024;
+                    }
+                    slice.setAttribute("uv", new THREE.Float32BufferAttribute(uvs, 2));
+                    wallGeoms.push(slice);
+                } else {
+                    slice.setAttribute("uv", new THREE.Float32BufferAttribute(uvs, 2));
+                    roofGeoms.push(slice);
+                }
+            }
+        }
+
+        if (roofGeoms.length > 0) {
+            const roofMesh = new THREE.Mesh(mergeGeometries(roofGeoms, false), this.roofMat);
+            roofMesh.castShadow = true;
+            roofMesh.receiveShadow = true;
+            this.staticGroup.add(roofMesh);
+        }
+        if (wallGeoms.length > 0) {
+            const wallMesh = new THREE.Mesh(mergeGeometries(wallGeoms, false), this.wallMat);
+            wallMesh.castShadow = true;
+            wallMesh.receiveShadow = true;
+            this.staticGroup.add(wallMesh);
+        }
 
         this.cachedMapVersion = world.mapVersion;
     }
 
     screenToGround(sx, sy) {
-        if (!this.lastMVP) return null;
         const rect = this.canvas.getBoundingClientRect();
-        const nx = ((sx - rect.left) / rect.width) * 2 - 1;
-        const ny = 1 - ((sy - rect.top) / rect.height) * 2;
-        const m = this.lastMVP;
-        const inv = new Float32Array(16);
-        inv[0] = m[5]*m[10]*m[15]-m[5]*m[11]*m[14]-m[9]*m[6]*m[15]+m[9]*m[7]*m[14]+m[13]*m[6]*m[11]-m[13]*m[7]*m[10];
-        inv[4] = -m[4]*m[10]*m[15]+m[4]*m[11]*m[14]+m[8]*m[6]*m[15]-m[8]*m[7]*m[14]-m[12]*m[6]*m[11]+m[12]*m[7]*m[10];
-        inv[8] = m[4]*m[9]*m[15]-m[4]*m[11]*m[13]-m[8]*m[5]*m[15]+m[8]*m[7]*m[13]+m[12]*m[5]*m[11]-m[12]*m[7]*m[9];
-        inv[12] = -m[4]*m[9]*m[14]+m[4]*m[10]*m[13]+m[8]*m[5]*m[14]-m[8]*m[6]*m[13]-m[12]*m[5]*m[10]+m[12]*m[6]*m[9];
-        inv[1] = -m[1]*m[10]*m[15]+m[1]*m[11]*m[14]+m[9]*m[2]*m[15]-m[9]*m[3]*m[14]-m[13]*m[2]*m[11]+m[13]*m[3]*m[10];
-        inv[5] = m[0]*m[10]*m[15]-m[0]*m[11]*m[14]-m[8]*m[2]*m[15]+m[8]*m[3]*m[14]+m[12]*m[2]*m[11]-m[12]*m[3]*m[10];
-        inv[9] = -m[0]*m[9]*m[15]+m[0]*m[11]*m[13]+m[8]*m[1]*m[15]-m[8]*m[3]*m[13]-m[12]*m[1]*m[11]+m[12]*m[3]*m[9];
-        inv[13] = m[0]*m[9]*m[14]-m[0]*m[10]*m[13]-m[8]*m[1]*m[14]+m[8]*m[2]*m[13]+m[12]*m[1]*m[10]-m[12]*m[2]*m[9];
-        inv[2] = m[1]*m[6]*m[15]-m[1]*m[7]*m[14]-m[5]*m[2]*m[15]+m[5]*m[3]*m[14]+m[13]*m[2]*m[7]-m[13]*m[3]*m[6];
-        inv[6] = -m[0]*m[6]*m[15]+m[0]*m[7]*m[14]+m[4]*m[2]*m[15]-m[4]*m[3]*m[14]-m[12]*m[2]*m[7]+m[12]*m[3]*m[6];
-        inv[10] = m[0]*m[5]*m[15]-m[0]*m[7]*m[13]-m[4]*m[1]*m[15]+m[4]*m[3]*m[13]+m[12]*m[1]*m[7]-m[12]*m[3]*m[5];
-        inv[14] = -m[0]*m[5]*m[14]+m[0]*m[6]*m[13]+m[4]*m[1]*m[14]-m[4]*m[2]*m[13]-m[12]*m[1]*m[6]+m[12]*m[2]*m[5];
-        inv[3] = -m[1]*m[6]*m[11]+m[1]*m[7]*m[10]+m[5]*m[2]*m[11]-m[5]*m[3]*m[10]-m[9]*m[2]*m[7]+m[9]*m[3]*m[6];
-        inv[7] = m[0]*m[6]*m[11]-m[0]*m[7]*m[10]-m[4]*m[2]*m[11]+m[4]*m[3]*m[10]+m[8]*m[2]*m[7]-m[8]*m[3]*m[6];
-        inv[11] = -m[0]*m[5]*m[11]+m[0]*m[7]*m[9]+m[4]*m[1]*m[11]-m[4]*m[3]*m[9]-m[8]*m[1]*m[7]+m[8]*m[3]*m[5];
-        inv[15] = m[0]*m[5]*m[10]-m[0]*m[6]*m[9]-m[4]*m[1]*m[10]+m[4]*m[2]*m[9]+m[8]*m[1]*m[6]-m[8]*m[2]*m[5];
-        const det = m[0]*inv[0] + m[1]*inv[4] + m[2]*inv[8] + m[3]*inv[12];
-        if (Math.abs(det) < 1e-8) return null;
-        const unproj = (ndcZ) => {
-            const x = inv[0]*nx + inv[4]*ny + inv[8]*ndcZ + inv[12];
-            const y = inv[1]*nx + inv[5]*ny + inv[9]*ndcZ + inv[13];
-            const z = inv[2]*nx + inv[6]*ny + inv[10]*ndcZ + inv[14];
-            const w = inv[3]*nx + inv[7]*ny + inv[11]*ndcZ + inv[15];
-            return [x / w, y / w, z / w];
-        };
-        const p0 = unproj(-1), p1 = unproj(1);
-        const dy = p1[1] - p0[1];
-        if (Math.abs(dy) < 1e-6) return null;
-        const t = -p0[1] / dy;
-        return { x: p0[0] + (p1[0] - p0[0]) * t, z: p0[2] + (p1[2] - p0[2]) * t };
+        const ndc = new THREE.Vector2(
+            ((sx - rect.left) / rect.width) * 2 - 1,
+            -((sy - rect.top) / rect.height) * 2 + 1
+        );
+        const raycaster = new THREE.Raycaster();
+        raycaster.setFromCamera(ndc, this.camera);
+        const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+        const hit = new THREE.Vector3();
+        if (raycaster.ray.intersectPlane(plane, hit)) {
+            return { x: hit.x, z: hit.z };
+        }
+        return null;
     }
 
     render(world) {
-        const gl = this.gl;
+        const w = this.canvas.clientWidth || window.innerWidth;
+        const h = this.canvas.clientHeight || window.innerHeight;
+        if (w !== this.lastW || h !== this.lastH) {
+            this.lastW = w; this.lastH = h;
+            this.renderer.setSize(w, h, false);
+            this.camera.aspect = w / Math.max(1, h);
+            this.camera.updateProjectionMatrix();
+            if (this.composer) this.composer.setSize(w, h);
+            if (this.bloomPass) this.bloomPass.setSize(w, h);
+        }
+
         if (this.cachedMapVersion !== world.mapVersion) {
             this.rebuildStaticCache(world);
         }
 
-        const dpr = Math.min(2, window.devicePixelRatio || 1);
-        const w = Math.floor(this.canvas.clientWidth * dpr);
-        const h = Math.floor(this.canvas.clientHeight * dpr);
-        if (this.canvas.width !== w || this.canvas.height !== h) {
-            this.canvas.width = w;
-            this.canvas.height = h;
-        }
-        gl.viewport(0, 0, w, h);
-        gl.enable(gl.DEPTH_TEST);
-        gl.clearColor(0.032, 0.042, 0.068, 1.0);
-        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-
+        // Smooth Orbital Chase Camera & Tracking Sun Shadow Frustum
         const cx = world.car.x, cz = world.car.z;
         const ex = cx + Math.cos(this.camYaw) * Math.cos(this.camPitch) * this.camDist;
-        const ey = Math.sin(this.camPitch) * this.camDist + 3.0;
+        const ey = Math.sin(this.camPitch) * this.camDist + 3.2;
         const ez = cz + Math.sin(this.camYaw) * Math.cos(this.camPitch) * this.camDist;
+        this.camera.position.set(ex, ey, ez);
+        this.camera.lookAt(cx, 0.85, cz);
 
-        const proj = mat4Perspective(0.75, w / Math.max(1, h), 0.5, 520.0);
-        const view = mat4LookAt([ex, ey, ez], [cx, 0.8, cz], [0, 1, 0]);
-        const mvp = mat4Mul(proj, view);
-        this.lastMVP = mvp;
+        this.sun.position.set(cx + 85, 130, cz + 65);
+        this.sun.target.position.set(cx, 0, cz);
+        this.sun.target.updateMatrixWorld();
 
-        gl.useProgram(this.prog);
-        gl.uniformMatrix4fv(this.uMVP, false, mvp);
-        gl.bindVertexArray(this.vao);
-
-        const bindAttribs = (vbo) => {
-            gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-            gl.enableVertexAttribArray(0);
-            gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0);
-            gl.enableVertexAttribArray(1);
-            gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12);
-        };
-
-        // 1. Cached Static City Triangles & Roads
-        bindAttribs(this.staticTriVbo);
-        gl.drawArrays(gl.TRIANGLES, 0, this.staticTriCount);
-        bindAttribs(this.staticLineVbo);
-        gl.drawArrays(gl.LINES, 0, this.staticLineCount);
-
-        // 2. Dynamic Entities (Crates, Target, A* Path, EKF Ellipse, LiDAR Rays, 3D Car)
-        const tris = [];
-        const lines = [];
-
-        for (const o of world.dynamicObstacles) {
-            this.pushBox(tris, o.x, 0, o.z, o.w, o.h, o.d, [0.95, 0.35, 0.20], [0.75, 0.20, 0.12]);
+        // Update Autonomous EV Pose, Wheels & LiDAR Puck
+        this.carGroup.position.set(world.car.x, 0, world.car.z);
+        this.carGroup.rotation.y = -world.car.yaw;
+        this.carBodyMat.color.setHex(
+            world.controllerMode === "adaptive" ? 0x22e3d0 : (world.controllerMode === "pid" ? 0xff9d3b : 0x60a5fa)
+        );
+        this.lidarTurret.rotation.y += 0.16;
+        for (const wh of this.wheels) {
+            if (wh.front) wh.pivot.rotation.y = -world.car.steer;
+            wh.mesh.rotation.z -= world.car.v * 0.045;
         }
 
-        const pg = world.parkGoal;
-        const gx = 2.8, gz = 2.8;
-        this.pushLine(lines, pg.x - gx, 0.12, pg.z - gz, pg.x + gx, 0.12, pg.z - gz, [0.1, 0.95, 0.55]);
-        this.pushLine(lines, pg.x + gx, 0.12, pg.z - gz, pg.x + gx, 0.12, pg.z + gz, [0.1, 0.95, 0.55]);
-        this.pushLine(lines, pg.x + gx, 0.12, pg.z + gz, pg.x - gx, 0.12, pg.z + gz, [0.1, 0.95, 0.55]);
-        this.pushLine(lines, pg.x - gx, 0.12, pg.z + gz, pg.x - gx, 0.12, pg.z - gz, [0.1, 0.95, 0.55]);
-        this.pushLine(lines, pg.x, 0.12, pg.z, pg.x, 8.0, pg.z, [0.1, 0.95, 0.55]);
+        // Update Dynamic Crates
+        while (this.dynObsGroup.children.length < world.dynamicObstacles.length) {
+            const o = world.dynamicObstacles[this.dynObsGroup.children.length];
+            const mesh = new THREE.Mesh(new THREE.BoxGeometry(o.w, o.h, o.d), this.crateMat);
+            mesh.position.set(o.x, o.h * 0.5, o.z);
+            mesh.castShadow = true;
+            mesh.receiveShadow = true;
+            this.dynObsGroup.add(mesh);
+        }
+        while (this.dynObsGroup.children.length > world.dynamicObstacles.length) {
+            this.dynObsGroup.remove(this.dynObsGroup.children[this.dynObsGroup.children.length - 1]);
+        }
 
-        let px = world.car.x, pz = world.car.z;
+        // Update Target Beacon & EKF Ellipse
+        this.goalGroup.position.set(world.parkGoal.x, 0, world.parkGoal.z);
+        this.ekfRing.position.set(world.ekf.x, 0, world.ekf.z);
+        this.ekfRing.scale.setScalar(world.ekf.sigma);
+        this.ekfMat.color.setHex(world.faultLidarNoise ? 0xff6b2b : 0x38bdf8);
+
+        // Update A* Route without reallocating GPU buffer
+        this.pathPos[0] = world.car.x;
+        this.pathPos[1] = 0.24;
+        this.pathPos[2] = world.car.z;
+        let pCnt = 1;
         for (const wp of world.waypoints) {
-            this.pushLine(lines, px, 0.22, pz, wp.x, 0.22, wp.z, [0.15, 0.95, 0.85]);
-            px = wp.x; pz = wp.z;
+            if (pCnt >= this.maxPathPts) break;
+            const o = pCnt * 3;
+            this.pathPos[o] = wp.x;
+            this.pathPos[o + 1] = 0.24;
+            this.pathPos[o + 2] = wp.z;
+            pCnt++;
         }
+        this.pathGeom.attributes.position.needsUpdate = true;
+        this.pathGeom.setDrawRange(0, pCnt);
 
-        const segs = 24;
-        const rSig = world.ekf.sigma;
-        for (let i = 0; i < segs; i++) {
-            const a0 = (i * Math.PI * 2) / segs, a1 = ((i + 1) * Math.PI * 2) / segs;
-            this.pushLine(lines,
-                world.ekf.x + Math.cos(a0) * rSig, 0.14, world.ekf.z + Math.sin(a0) * rSig,
-                world.ekf.x + Math.cos(a1) * rSig, 0.14, world.ekf.z + Math.sin(a1) * rSig,
-                world.faultLidarNoise ? [1.0, 0.45, 0.20] : [0.25, 0.85, 1.0]);
+        // Update 360-deg LiDAR Scan Rays
+        const hits = world.lidarHits;
+        const nHits = Math.min(72, hits.length);
+        for (let i = 0; i < nHits; i++) {
+            const pt = hits[i];
+            const o = i * 6;
+            this.lidarPos[o] = world.car.x; this.lidarPos[o + 1] = 0.85; this.lidarPos[o + 2] = world.car.z;
+            this.lidarPos[o + 3] = pt.x; this.lidarPos[o + 4] = 0.85; this.lidarPos[o + 5] = pt.z;
+            const r = pt.hit ? 1.0 : 0.12, g = pt.hit ? 0.22 : 0.42, b = pt.hit ? 0.45 : 0.52;
+            this.lidarCols[o] = r; this.lidarCols[o + 1] = g; this.lidarCols[o + 2] = b;
+            this.lidarCols[o + 3] = r; this.lidarCols[o + 4] = g; this.lidarCols[o + 5] = b;
         }
+        this.lidarLines.geometry.attributes.position.needsUpdate = true;
+        this.lidarLines.geometry.attributes.color.needsUpdate = true;
 
-        for (const h of world.lidarHits) {
-            const col = h.hit ? [0.98, 0.28, 0.45] : [0.10, 0.36, 0.44];
-            this.pushLine(lines, world.car.x, 0.72, world.car.z, h.x, 0.72, h.z, col);
-        }
-
-        const ca = Math.cos(world.car.yaw), sa = Math.sin(world.car.yaw);
-        const rotBox = (lx, ly, lz, sx, sy, sz, colT, colS) => {
-            const hw = sx * 0.5, hd = sz * 0.5;
-            const pts = [
-                [-hw, 0, -hd], [hw, 0, -hd], [hw, 0, hd], [-hw, 0, hd],
-                [-hw, sy, -hd], [hw, sy, -hd], [hw, sy, hd], [-hw, sy, hd]
-            ].map(([bx, by, bz]) => {
-                const wx = world.car.x + (lx + bx) * ca - (lz + bz) * sa;
-                const wz = world.car.z + (lx + bx) * sa + (lz + bz) * ca;
-                return [wx, ly + by, wz];
-            });
-            const tri = (i, j, k, c) => {
-                tris.push(pts[i][0], pts[i][1], pts[i][2], c[0], c[1], c[2],
-                          pts[j][0], pts[j][1], pts[j][2], c[0], c[1], c[2],
-                          pts[k][0], pts[k][1], pts[k][2], c[0], c[1], c[2]);
-            };
-            const q = (a, b, c, d, col) => { tri(a, b, c, col); tri(a, c, d, col); };
-            q(4, 5, 6, 7, colT);
-            q(0, 1, 5, 4, colS); q(2, 3, 7, 6, colS);
-            q(1, 2, 6, 5, colS); q(3, 0, 4, 7, colS);
-        };
-        const bodyCol = world.controllerMode === "adaptive" ? [0.16, 0.90, 0.85]
-                      : (world.controllerMode === "pid" ? [0.95, 0.58, 0.20] : [0.45, 0.72, 1.0]);
-        rotBox(0, 0.25, 0, 3.2, 0.55, 1.7, bodyCol, [bodyCol[0]*0.6, bodyCol[1]*0.6, bodyCol[2]*0.7]);
-        rotBox(-0.2, 0.80, 0, 1.7, 0.45, 1.35, [0.14, 0.18, 0.26], [0.09, 0.12, 0.18]);
-        rotBox(-0.1, 1.25, 0, 0.45, 0.22, 0.45, [0.98, 0.25, 0.50], [0.7, 0.15, 0.35]);
-
-        bindAttribs(this.vbo);
-        const triArr = new Float32Array(tris);
-        gl.bufferData(gl.ARRAY_BUFFER, triArr, gl.DYNAMIC_DRAW);
-        gl.drawArrays(gl.TRIANGLES, 0, triArr.length / 6);
-
-        const lineArr = new Float32Array(lines);
-        gl.bufferData(gl.ARRAY_BUFFER, lineArr, gl.DYNAMIC_DRAW);
-        gl.drawArrays(gl.LINES, 0, lineArr.length / 6);
+        if (this.composer) this.composer.render();
+        else this.renderer.render(this.scene, this.camera);
     }
 }

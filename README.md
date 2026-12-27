@@ -1,12 +1,15 @@
-# WebHIL Studio — Live OpenStreetMap 3D Autonomous Vehicle HIL & WebSerial MCU Bridge
+# WebHIL Studio — Live Hybrid OSM + Satellite-AI 3D Autonomous HIL & WebSerial MCU Bridge
 
-**WebHIL Studio** brings real-world OpenStreetMap cities, 360° LiDAR, A* street routing, EKF pose estimation, online fault-adaptive steering control, and direct Chrome/Edge **WebSerial** STM32/ESP32 Hardware-in-the-Loop simulation into a single zero-install, zero-dependency WebGL2 web app.
+**Live Browser Demo:** https://ali45-max.github.io/webhil-studio/
 
-Companion web edition to [`ali45-max/stm32-autonomous-hil-sim`](https://github.com/ali45-max/stm32-autonomous-hil-sim) — porting its live OSM ENU vector map projection (`gps_map_engine.py`) directly into WebGL2 so anyone can load any city or GPS coordinate on Earth in one click without Python, PyOpenGL, or OpenOCD setup.
+**WebHIL Studio** brings real-world OpenStreetMap road networks, **Overture Maps** satellite-AI building footprints (via serverless PMTiles HTTP Range requests), 360° LiDAR, A* street routing, EKF pose estimation, online fault-adaptive steering control, and direct Chrome/Edge **WebSerial** STM32/ESP32 Hardware-in-the-Loop simulation into a single zero-install Three.js PBR 3D web app.
+
+Companion web edition to [`ali45-max/stm32-autonomous-hil-sim`](https://github.com/ali45-max/stm32-autonomous-hil-sim) — porting its live OSM ENU vector map projection (`gps_map_engine.py`) directly into Three.js (`PCFSoftShadowMap`, selective `UnrealBloomPass`, Esri `Z=18` satellite underlay toggle, and Chaikin-smoothed mitered road ribbons) so anyone can load any city or GPS coordinate on Earth in one click without Python, PyOpenGL, or OpenOCD setup.
 
 ## Key Capabilities
 
-- **Live OpenStreetMap 3D Cities (Anywhere on Earth):** Search any city, street, or `lat, lon` (or pick *Ortaköy Istanbul*, *Isartor Munich*, *Gaziantep*, *Shibuya Tokyo*) via CORS-enabled Nominatim + OSM XML APIs. Extrudes polygonal building footprints and multi-width ENU road networks with bridge/tunnel styling directly in WebGL2.
+- **Hybrid OpenStreetMap + Overture Satellite-AI 3D Cities:** Search any city, street, or `lat, lon` (or pick *Ortaköy Istanbul*, *Isartor Munich*, *Gaziantep*, *Shibuya Tokyo*). Fetches live OSM street networks + landuse (`water`, `park`, `footway`) and fills unmapped regions directly from Overture Maps `buildings.pmtiles` (Microsoft/Google/Meta AI satellite footprints) via HTTP Range Requests, extruded with soft shadows and architectural glass facades.
+- **3 Base Modes (`Base: Vector Urban` / `Satellite` / `Clean CAD`):** Switch cleanly between procedural vector urban parks/water, `Z=18` Esri World Imagery aerial tiles aligned to exact ENU coordinates, or clean CAD grid.
 - **Interactive Street A\* Routing & Obstacle Rerouting:** Click any road on the 3D map to move the destination beacon; `Shift + Click` (or click **Drop Crate**) to place road hazards and watch A* dynamically reroute around blocked city blocks.
 - **Live Hardware Fault Injection (`Adaptive Brain` vs `Classical PID`):**
   - **Flip Steer:** Simulates inverted steering servo wiring mid-drive. Classical PID diverges into buildings; **Adaptive Brain** runs an online reafference polarity estimator (`estSteerCorr` crossing smoothly from `+1.00` to `-1.00 (ADAPTED!)`) to stabilize without manual reset.

@@ -32,9 +32,11 @@ export class SimWorld {
         this.mapMode = "grid";               // "grid" | "osm"
         this.mapVersion = 1;
         this.mapLabel = "Synthetic HIL City";
+        this.currentStreet = "Synthetic Grid Ave";
         this.worldBound = 44.0;
         this.buildings = [];
         this.roadEdges = [];
+        this.roadPolylines = [];
         this.osmNodes = new Map();
         this.osmAdj = new Map();
         this.osmRegion = null;
@@ -72,9 +74,11 @@ export class SimWorld {
         this.preset = preset;
         this.mapMode = "grid";
         this.mapLabel = preset === "uturn" ? "MPC U-Turn Testbed" : "Synthetic 4x4 City";
+        this.currentStreet = "Synthetic Grid Ave";
         this.worldBound = 44.0;
         this.buildings = [];
         this.roadEdges = [];
+        this.roadPolylines = [];
         this.osmNodes = new Map();
         this.osmAdj = new Map();
         this.dynamicObstacles = [];
@@ -124,11 +128,12 @@ export class SimWorld {
         this.preset = "osm";
         this.mapMode = "osm";
         this.mapLabel = `OSM: ${region.label} (${region.lat.toFixed(4)}, ${region.lon.toFixed(4)})`;
-        this.worldBound = 225.0;
+        this.worldBound = 260.0;
         this.dynamicObstacles = [];
         this.osmNodes = region.nodes;
         this.osmAdj = region.adj;
         this.roadEdges = region.edges;
+        this.roadPolylines = region.roadPolylines || [];
 
         // Pick largest connected component near map center for reliable A* routes
         const visited = new Set();
@@ -168,6 +173,7 @@ export class SimWorld {
         const startYaw = Math.atan2(bestEdge.z2 - bestEdge.z1, bestEdge.x2 - bestEdge.x1);
         const startX = 0.5 * (bestEdge.x1 + bestEdge.x2);
         const startZ = 0.5 * (bestEdge.z1 + bestEdge.z2);
+        this.currentStreet = bestEdge?.name || `${bestEdge?.hw || "urban"} road`;
 
         this.car = { x: startX, z: startZ, yaw: startYaw, v: 0, steer: 0, throttle: 0, brake: 0 };
         this.ekf = { x: startX, z: startZ, yaw: startYaw, sigma: 0.45 };
@@ -204,7 +210,7 @@ export class SimWorld {
         if (this.mapMode !== "osm" || this.roadEdges.length === 0) {
             return { x: Math.max(-36, Math.min(36, x)), z: Math.max(-36, Math.min(36, z)), nodeId: null };
         }
-        let bestD = 1e9, bestPt = { x, z }, bestNodeId = null;
+        let bestD = 1e9, bestPt = { x, z }, bestNodeId = null, streetName = "Urban Street";
         for (const e of this.roadEdges) {
             const dx = e.x2 - e.x1, dz = e.z2 - e.z1;
             const lenSq = dx * dx + dz * dz;
@@ -216,9 +222,10 @@ export class SimWorld {
                 bestD = d;
                 bestPt = { x: px, z: pz };
                 bestNodeId = t < 0.5 ? e.u : e.v;
+                streetName = e.name || `${e.hw} road`;
             }
         }
-        return { x: bestPt.x, z: bestPt.z, nodeId: bestNodeId };
+        return { x: bestPt.x, z: bestPt.z, nodeId: bestNodeId, streetName };
     }
 
     setGoalAt(x, z) {
@@ -406,6 +413,9 @@ export class SimWorld {
     step(dt, manualInput = { throttle: 0, steer: 0 }, externalCmd = null) {
         this.missionTime += dt;
         this.castLidar();
+        if (this.mapMode === "osm" && (Math.floor(this.missionTime * 60) % 15 === 0)) {
+            this.currentStreet = this.snapToRoad(this.car.x, this.car.z).streetName;
+        }
 
         while (this.waypoints.length > 1) {
             const w = this.waypoints[0];
