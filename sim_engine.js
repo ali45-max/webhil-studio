@@ -5,8 +5,8 @@
 // Upper Layer: 16x16 D2Q9 Wave / Phonon Reafference Cortex (Anomalies & Gains)
 // ============================================================================
 
-import { D2Q9Cortex } from "./d2q9_cortex.js?v=18";
-import { STM32VCU, ExtendedKalmanFilter5, VCU_CONST } from "./stm32_vcu.js?v=18";
+import { D2Q9Cortex } from "./d2q9_cortex.js?v=19";
+import { STM32VCU, ExtendedKalmanFilter5, VCU_CONST } from "./stm32_vcu.js?v=19";
 
 function wrapRad(a) {
     while (a > Math.PI) a -= 2 * Math.PI;
@@ -448,18 +448,24 @@ export class SimWorld {
             const curG = g.get(cur) ?? 1e9;
             for (const edge of (this.osmAdj.get(cur) || [])) {
                 const nbNd = this.osmNodes.get(edge.to);
-                const mx = 0.5 * (curNd.x + nbNd.x), mz = 0.5 * (curNd.z + nbNd.z);
+                const sdx = nbNd.x - curNd.x, sdz = nbNd.z - curNd.z;
+                const sLenSq = sdx * sdx + sdz * sdz;
+                const segDist = (px, pz) => {
+                    if (sLenSq < 0.05) return Math.hypot(px - curNd.x, pz - curNd.z);
+                    const t = Math.max(0, Math.min(1, ((px - curNd.x) * sdx + (pz - curNd.z) * sdz) / sLenSq));
+                    return Math.hypot(px - (curNd.x + t * sdx), pz - (curNd.z + t * sdz));
+                };
                 let obsCost = 0;
                 for (const o of this.dynamicObstacles) {
-                    if (Math.hypot(mx - o.x, mz - o.z) < 4.0 || Math.hypot(nbNd.x - o.x, nbNd.z - o.z) < 3.6) {
-                        obsCost = 450.0;
+                    if (segDist(o.x, o.z) < 3.0) {
+                        obsCost = 4500.0;
                         break;
                     }
                 }
                 if (obsCost === 0 && this.tempAvoidPts) {
                     for (const tp of this.tempAvoidPts) {
-                        if (Math.hypot(mx - tp.x, mz - tp.z) < 4.2 || Math.hypot(nbNd.x - tp.x, nbNd.z - tp.z) < 3.8) {
-                            obsCost = 450.0;
+                        if (segDist(tp.x, tp.z) < 3.2) {
+                            obsCost = 4500.0;
                             break;
                         }
                     }
@@ -553,6 +559,41 @@ export class SimWorld {
             }
         }
 
+        // Dynamic Crate / Obstacle Lateral Bypass (prevents head-on loops on single-edge boulevards!)
+        let bypassing = false;
+        let dirX = targetPt.x - this.car.x, dirZ = targetPt.z - this.car.z;
+        const tLen = Math.hypot(dirX, dirZ);
+        if (tLen > 2.5 && this.dynamicObstacles.length > 0) {
+            const ux = dirX / tLen, uz = dirZ / tLen;
+            const nx = -uz, nz = ux;
+            let bestObs = null, bestObsDist = 16.0;
+            for (const o of this.dynamicObstacles) {
+                const ox = o.x - this.car.x, oz = o.z - this.car.z;
+                const dist = Math.hypot(ox, oz);
+                const projAlong = ox * ux + oz * uz;
+                const projFwd = ox * fwdX + oz * fwdZ;
+                const perp = Math.abs(ox * nx + oz * nz);
+                if (dist < bestObsDist && projFwd > -1.8 && projAlong > -1.5 && projAlong < tLen + 1.5 && perp < 3.4) {
+                    bestObsDist = dist;
+                    bestObs = o;
+                }
+            }
+            if (bestObs) {
+                const latCar = (this.car.x - bestObs.x) * nx + (this.car.z - bestObs.z) * nz;
+                const sgnPref = Math.abs(latCar) > 0.55 ? (latCar >= 0 ? 1 : -1) : 1;
+                const bypassR = 4.6;
+                for (const sgn of [sgnPref, -sgnPref]) {
+                    const cx = bestObs.x + ux * 2.2 + nx * sgn * bypassR;
+                    const cz = bestObs.z + uz * 2.2 + nz * sgn * bypassR;
+                    if (!this.isPointBlocked(cx, cz, 0.95)) {
+                        targetPt = { x: cx, z: cz };
+                        bypassing = true;
+                        break;
+                    }
+                }
+            }
+        }
+
         const dx = targetPt.x - this.car.x;
         const dz = targetPt.z - this.car.z;
         const ld = Math.max(2.2, Math.hypot(dx, dz));
@@ -563,7 +604,7 @@ export class SimWorld {
         const steerRad = Math.max(-0.56, Math.min(0.56, Math.atan2(2.0 * L * Math.sin(alpha), ld)));
         const absErr = Math.abs(alphaDeg);
         const speedScale = absErr > 35.0 ? 0.45 : (absErr > 18.0 ? 0.70 : 1.0);
-        return { steerRad, speedScale, alphaDeg, targetYaw, reached: false };
+        return { steerRad, speedScale, alphaDeg, targetYaw, bypassing, reached: false };
     }
 
     _getRearAxlePos(x, z, yaw) {
@@ -998,9 +1039,15 @@ export class SimWorld {
                     wantBrake = true;
                     rawThr = 1.0;
                 } else {
-                    // 1. Corridor Road Centering (keeps vehicle off OSM sidewalks in sharp curves)
-                    let steerCmd = pp.steerRad + avoidSteer;
-                    if (this.mapMode === "osm") {
+                    // 1. Dynamic Swerve / Overtake around obstacles inside forward lane before hitting bumper!
+                    let steerCmd = pp.steerRad + (pp.bypassing ? avoidSteer * 0.25 : avoidSteer);
+                    const sideHasRoom = Math.max(frontLeftDiag, frontRightDiag) > 4.8;
+                    if (!pp.bypassing && frontMin < 11.2 && avoidCount > 0 && sideHasRoom && distGoal > 5.0) {
+                        const swerveW = Math.min(1.0, (11.2 - frontMin) / 6.2);
+                        const clearSign = (frontRightDiag * 2.0 + rightClear * 0.05) >= (frontLeftDiag * 2.0 + leftClear * 0.05) ? 1 : -1;
+                        steerCmd = pp.steerRad * (1.0 - 0.85 * swerveW) + (clearSign * 0.52) * swerveW;
+                    } else if (!pp.bypassing && this.mapMode === "osm" && frontMin >= 11.5) {
+                        // Corridor Road Centering only when ahead is clear (never fight crate swerve!)
                         const snap = this.snapToRoad(this.car.x, this.car.z);
                         const latErr = Math.hypot(this.car.x - snap.x, this.car.z - snap.z);
                         const halfW = (snap.roadWidth || 7.0) * 0.5;
@@ -1012,8 +1059,8 @@ export class SimWorld {
                     }
 
                     // 2. Diagonal fender shield from main_sim.py (stops corner clipping)
-                    if (frontRightDiag < 2.2) steerCmd = Math.min(steerCmd, -0.38);
-                    else if (frontLeftDiag < 2.2) steerCmd = Math.max(steerCmd, 0.38);
+                    if (frontRightDiag < 2.3) steerCmd = Math.min(steerCmd, -0.42);
+                    else if (frontLeftDiag < 2.3) steerCmd = Math.max(steerCmd, 0.42);
                     rawSteer = Math.max(-0.56, Math.min(0.56, steerCmd));
 
                     // 3. Steer-ratio corner speed scaling + AEB Dynamic Brake Carpet
