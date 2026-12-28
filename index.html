@@ -279,6 +279,7 @@
       <button id="fNoise">Jam GPS/LiDAR</button>
       <button id="fDrop">Drop Crate</button>
     </div>
+    <button id="fEstop" style="width:100%; margin-top:5px;">HW E-Stop Lockout [E]</button>
   </div>
 
   <div>
@@ -302,11 +303,14 @@
   </div>
 
   <div>
-    <div class="section-lbl">Direct USB Hardware Bridge (No OpenOCD)</div>
+    <div class="section-lbl">STM32F407 VCU Bridge (921600 Baud)</div>
     <button id="btnConnectUsb" class="btn-primary">Connect STM32 / ESP32 via WebSerial</button>
     <div class="metrics-box" style="margin-top:5px; font-size:10.5px;">
-      <div class="m-row"><span>USB Link</span><span id="usbState" class="val-amber">Standalone Sim</span></div>
-      <div id="usbLog" style="color:#8a9bb5; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">Stream: $HIL,v,fLidar,l,r,x,z @ 921600</div>
+      <div class="m-row"><span>USB Link</span><span id="usbState" class="val-amber">STM32F407 VCU Twin</span></div>
+      <div class="m-row"><span>PA4 DAC1 / Cmd</span><span id="vcuDac" class="val-cyan">0.00V (N)</span></div>
+      <div class="m-row"><span>TIM4 Steer / Brake</span><span id="vcuStep" class="val-cyan">0st · 4000st</span></div>
+      <div class="m-row"><span>TIM3 Encoder</span><span id="vcuEnc" class="val-green">0 ticks</span></div>
+      <div id="usbLog" style="color:#8a9bb5; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">Stream: $HIL -&gt; $VCU @ 921600 · WDG OK</div>
     </div>
   </div>
 
@@ -320,10 +324,10 @@
 </div>
 
 <script type="module">
-import { SimWorld } from "./sim_engine.js?v=16";
-import { WebGL3DView } from "./webgl_view.js?v=16";
-import { WebSerialBridge } from "./webserial_hil.js?v=16";
-import { OSM_PRESETS, geocodeLocation, fetchOsmRegion } from "./osm_map.js?v=16";
+import { SimWorld } from "./sim_engine.js?v=18";
+import { WebGL3DView } from "./webgl_view.js?v=18";
+import { WebSerialBridge } from "./webserial_hil.js?v=18";
+import { OSM_PRESETS, geocodeLocation, fetchOsmRegion } from "./osm_map.js?v=18";
 
 const world = new SimWorld();
 const glCanvas = document.getElementById("glCanvas");
@@ -335,7 +339,8 @@ const keys = new Set();
 window.addEventListener("keydown", (e) => {
   if (document.activeElement && document.activeElement.tagName === "INPUT") return;
   keys.add(e.key.toLowerCase());
-  if (e.key.toLowerCase() === "r") world.resetMission(world.preset);
+  if (e.key.toLowerCase() === "r") { world.resetMission(world.preset); syncFaultButtons(); }
+  if (e.key.toLowerCase() === "e") { world.hwEstop = !world.hwEstop; syncFaultButtons(); }
 });
 window.addEventListener("keyup", (e) => keys.delete(e.key.toLowerCase()));
 
@@ -481,14 +486,17 @@ btnSat.onclick = () => {
 const fSteer = document.getElementById("fSteer");
 const fPower = document.getElementById("fPower");
 const fNoise = document.getElementById("fNoise");
+const fEstop = document.getElementById("fEstop");
 function syncFaultButtons() {
   fSteer.className = world.faultSteerFlip ? "active-danger" : "";
   fPower.className = world.faultThrottleDrop ? "active-danger" : "";
   fNoise.className = world.faultLidarNoise ? "active-danger" : "";
+  fEstop.className = world.hwEstop ? "active-danger" : "";
 }
 fSteer.onclick = () => { world.faultSteerFlip = !world.faultSteerFlip; syncFaultButtons(); };
 fPower.onclick = () => { world.faultThrottleDrop = !world.faultThrottleDrop; syncFaultButtons(); };
 fNoise.onclick = () => { world.faultLidarNoise = !world.faultLidarNoise; syncFaultButtons(); };
+fEstop.onclick = () => { world.hwEstop = !world.hwEstop; syncFaultButtons(); };
 document.getElementById("fDrop").onclick = () => {
   const ox = world.car.x + Math.cos(world.car.yaw) * 9.0;
   const oz = world.car.z + Math.sin(world.car.yaw) * 9.0;
@@ -551,7 +559,10 @@ function tick(now) {
   if (frameCounter % 3 === 0) {
     document.getElementById("mStreet").textContent = world.currentStreet || "Urban Road";
     document.getElementById("mSpeed").textContent = `${world.car.v.toFixed(1)} m/s · ${displayFps.toFixed(0)} FPS`;
-    document.getElementById("mEkf").textContent = `±${world.ekf.sigma.toFixed(2)} m`;
+    const ekfEl = document.getElementById("mEkf");
+    const gpsOk = world.ekfNav ? world.ekfNav.gpsAvailable : !world.faultLidarNoise;
+    ekfEl.textContent = gpsOk ? `±${world.ekf.sigma.toFixed(2)} m (GPS)` : `±${world.ekf.sigma.toFixed(2)} m (IMU+ENC DR)`;
+    ekfEl.className = gpsOk ? "val-green" : "val-amber";
     const polEl = document.getElementById("mPol");
     polEl.textContent = `${world.estSteerCorr >= 0 ? "+" : ""}${world.estSteerCorr.toFixed(2)} ${world.estSteerSign < 0 ? "(ADAPTED!)" : "(Normal)"}`;
     polEl.className = world.estSteerSign < 0 ? "val-amber" : "val-cyan";
@@ -560,7 +571,12 @@ function tick(now) {
     crEl.className = world.crashCount > 0 ? "val-danger" : "val-green";
     const gEl = document.getElementById("mGoal");
     gEl.textContent = world.goalReached ? "PARKED (Click road!)" : world.autoState;
-    gEl.className = (world.autoState === "MPC_UTURN" || world.autoState === "REVERSE_ARC") ? "val-amber" : (world.goalReached ? "val-cyan" : "val-green");
+    gEl.className = (world.hwEstop || world.autoState === "HW E-STOP") ? "val-danger" : ((world.autoState === "MPC_UTURN" || world.autoState === "REVERSE_RECOVER" || world.autoState === "RECOVER_TURN") ? "val-amber" : (world.goalReached ? "val-cyan" : "val-green"));
+
+    const vcu = world.vcuState || {};
+    document.getElementById("vcuDac").textContent = `${(vcu.pa4Volts || 0).toFixed(2)}V (${vcu.cmd || "N"} · ${vcu.dac || 0})`;
+    document.getElementById("vcuStep").textContent = `${vcu.steerCurSteps || 0}st · brk ${vcu.brakeCurSteps || 4000}`;
+    document.getElementById("vcuEnc").textContent = `${vcu.encoderCount || 0} ticks`;
     if (serial.connected) document.getElementById("usbLog").textContent = serial.lastRxText;
 
     // Render 16x16 D2Q9 Reafference Lattice Activity

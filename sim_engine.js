@@ -5,7 +5,8 @@
 // Upper Layer: 16x16 D2Q9 Wave / Phonon Reafference Cortex (Anomalies & Gains)
 // ============================================================================
 
-import { D2Q9Cortex } from "./d2q9_cortex.js?v=16";
+import { D2Q9Cortex } from "./d2q9_cortex.js?v=18";
+import { STM32VCU, ExtendedKalmanFilter5, VCU_CONST } from "./stm32_vcu.js?v=18";
 
 function wrapRad(a) {
     while (a > Math.PI) a -= 2 * Math.PI;
@@ -72,6 +73,15 @@ export class SimWorld {
         this.lidarRays = new Float32Array(72); // 72 rays @ 5 deg
         this.lidarHits = [];
         this.cortex = new D2Q9Cortex();
+        this.vcu = new STM32VCU();
+        this.ekfNav = new ExtendedKalmanFilter5(0, 0, 0);
+        this.vcuHeartbeat = 0;
+        this.hwEstop = false;
+        this.vcuState = {
+            cmd: "N", rpmStep: 1, dac: 0, pa4Volts: 0, steerTargetSteps: 0,
+            steerCurSteps: 0, brakeCurSteps: 4000, encoderCount: 0,
+            hallPeriodUs: 0, estopActive: false, brakeLampOn: false, signals: 0
+        };
 
         this.resetMission("city");
     }
@@ -81,8 +91,11 @@ export class SimWorld {
         this.faultSteerFlip = false;
         this.faultThrottleDrop = false;
         this.faultLidarNoise = false;
+        this.hwEstop = false;
 
         this.cortex.reset();
+        this.vcu.reset();
+        if (this.car) this.ekfNav.reset(this.car.x, this.car.z, this.car.yaw);
         this.estSteerCorr = 1.0;
         this.estSteerSign = 1.0;
         this.predSteer = 0;
@@ -94,7 +107,7 @@ export class SimWorld {
         this.missionTime = 0;
         this.goalReached = false;
 
-        this.autoState = "LANE_FOLLOW"; // "LANE_FOLLOW" | "REVERSE_ARC" | "MPC_UTURN" | "PARKED"
+        this.autoState = "LANE_FOLLOW"; // "LANE_FOLLOW" | "MPC_UTURN" | "REVERSE_RECOVER" | "RECOVER_TURN" | "PARKED"
         this.mpcPrevGear = 1;
         this.mpcGearHoldT = 0;
         this.mpcStallT = 0;
@@ -104,6 +117,13 @@ export class SimWorld {
         this.reverseArcPts = [];
         this.reverseArcTimer = 0;
         this.uturnTimer = 0;
+        this.uturnBraking = false;
+        this.recoverTimer = 0;
+        this.recoverTargetYaw = this.car ? this.car.yaw : 0;
+        this.turnDirSign = 1;
+        this.consecutiveStucks = 0;
+        this.lastStuckTime = -10.0;
+        this.turnCooldownT = 0;
         this.tempAvoidPts = [];
     }
 
@@ -159,6 +179,7 @@ export class SimWorld {
                Math.hypot(this.waypoints[0].x - this.car.x, this.waypoints[0].z - this.car.z) < 7.0) {
             this.waypoints.shift();
         }
+        this._checkInitialUTurn();
     }
 
     /**
@@ -245,13 +266,14 @@ export class SimWorld {
         this.prevYaw = this.car.yaw;
         this.mapVersion++;
         this.computeAStarRoute();
+        this._checkInitialUTurn();
     }
 
     snapToRoad(x, z) {
         if (this.mapMode !== "osm" || this.roadEdges.length === 0) {
-            return { x: Math.max(-36, Math.min(36, x)), z: Math.max(-36, Math.min(36, z)), nodeId: null };
+            return { x: Math.max(-36, Math.min(36, x)), z: Math.max(-36, Math.min(36, z)), nodeId: null, streetName: "Synthetic Grid Ave", roadWidth: 8.4 };
         }
-        let bestD = 1e9, bestPt = { x, z }, bestNodeId = null, streetName = "Urban Street";
+        let bestD = 1e9, bestPt = { x, z }, bestNodeId = null, streetName = "Urban Street", roadWidth = 7.0;
         for (const e of this.roadEdges) {
             const dx = e.x2 - e.x1, dz = e.z2 - e.z1;
             const lenSq = dx * dx + dz * dz;
@@ -264,16 +286,54 @@ export class SimWorld {
                 bestPt = { x: px, z: pz };
                 bestNodeId = t < 0.5 ? e.u : e.v;
                 streetName = e.name || `${e.hw} road`;
+                roadWidth = e.width || 7.0;
             }
         }
-        return { x: bestPt.x, z: bestPt.z, nodeId: bestNodeId, streetName };
+        return { x: bestPt.x, z: bestPt.z, nodeId: bestNodeId, streetName, roadWidth };
     }
 
     setGoalAt(x, z) {
         const snapped = this.snapToRoad(x, z);
         this.parkGoal = { x: snapped.x, z: snapped.z, yaw: this.car.yaw };
         this.goalReached = false;
+        this.autoState = "LANE_FOLLOW";
+        this.mpcBestTraj = [];
+        this.recoverTimer = 0;
+        this.uturnTimer = 0;
+        this.turnCooldownT = 0;
         this.computeAStarRoute();
+        this._checkInitialUTurn();
+    }
+
+    /**
+     * Exact port of compute_initial_uturn_target() from main_sim.py:
+     * If the first meaningful route segment is > 95 deg behind the car's heading,
+     * immediately brake in-place and engage compact MPC U-Turn instead of looping wide.
+     */
+    _checkInitialUTurn() {
+        if (!this.waypoints || this.waypoints.length === 0) return;
+        let wp = this.waypoints[this.waypoints.length - 1];
+        for (const p of this.waypoints) {
+            if (Math.hypot(p.x - this.car.x, p.z - this.car.z) >= 4.0) {
+                wp = p;
+                break;
+            }
+        }
+        const dx = wp.x - this.car.x, dz = wp.z - this.car.z;
+        if (Math.hypot(dx, dz) < 2.0) return;
+        const targetYaw = Math.atan2(dz, dx);
+        const errDeg = Math.abs((wrapRad(targetYaw - this.car.yaw) * 180) / Math.PI);
+        if (errDeg > 95.0) {
+            this.lockedUturnYaw = targetYaw;
+            this.lockedUturnPt = { x: this.car.x, z: this.car.z };
+            this.autoState = "MPC_UTURN";
+            this.uturnTimer = 0;
+            this.uturnBraking = Math.abs(this.car.v) > 0.45;
+            this.mpcGearHoldT = 0;
+            this.mpcStallT = 0;
+            this.mpcPrevGear = 1;
+            this.stuckTimer = 0;
+        }
     }
 
     addObstacle(x, z) {
@@ -477,14 +537,14 @@ export class SimWorld {
             const dx = wp.x - this.car.x, dz = wp.z - this.car.z;
             const dist = Math.hypot(dx, dz);
             const dotFwd = (dx * fwdX + dz * fwdZ) / Math.max(0.1, dist);
-            if (dist < 4.5 || (dotFwd < -0.10 && dist < 11.5)) {
+            if (dist < 4.0 || (dotFwd < -0.10 && dist < 9.5)) {
                 this.waypoints.shift();
             } else {
                 break;
             }
         }
 
-        const lookahead = Math.max(4.5, Math.min(13.5, 4.2 + 0.65 * Math.abs(this.car.v))) * lookaheadScale;
+        const lookahead = Math.max(4.0, Math.min(8.2, 3.8 + 0.52 * Math.abs(this.car.v))) * lookaheadScale;
         let targetPt = this.waypoints[this.waypoints.length - 1];
         for (const wp of this.waypoints) {
             if (Math.hypot(wp.x - this.car.x, wp.z - this.car.z) >= lookahead) {
@@ -609,6 +669,7 @@ export class SimWorld {
                 const tanD = Math.tan((steerDeg * Math.PI) / 180);
                 const traj = [];
                 let validSteps = 0;
+                let maxLatPen = 0;
 
                 for (let k = 0; k < horizonSteps; k++) {
                     const yawRate = (vSim / L) * tanD;
@@ -616,6 +677,11 @@ export class SimWorld {
                     x += Math.cos(yaw) * vSim * dtStep;
                     z += Math.sin(yaw) * vSim * dtStep;
                     if (this.isPointBlocked(x, z, 0.80)) break;
+                    if (this.mapMode === "osm") {
+                        const sn = this.snapToRoad(x, z);
+                        const lat = Math.hypot(x - sn.x, z - sn.z);
+                        if (lat > maxLatPen) maxLatPen = lat;
+                    }
                     validSteps++;
                     traj.push({ x, z });
                 }
@@ -628,7 +694,7 @@ export class SimWorld {
                 const roadCenterPen = this.mapMode === "osm" ? Math.hypot(x - snapEnd.x, z - snapEnd.z) : 0;
                 const steerMag = Math.abs(steerDeg) / 34.0;
 
-                let score = (yawImprove * 16.0) + (validSteps * 6.0) - (endErrDeg * 1.1) - (distRef * 0.14) - (roadCenterPen * 1.8) + (steerMag * 10.0);
+                let score = (yawImprove * 16.0) + (validSteps * 6.0) - (endErrDeg * 1.1) - (distRef * 0.14) - (roadCenterPen * 1.6) - (maxLatPen * 2.4) + (steerMag * 10.0);
                 if (gear === this.mpcPrevGear && this.mpcStallT < 0.40) score += 15.0;
                 else if (gear !== this.mpcPrevGear && this.mpcStallT >= 0.40) score += 35.0;
                 else if (this.mpcGearHoldT < 0.50 && this.mpcStallT < 0.40) score -= 22.0;
@@ -663,9 +729,11 @@ export class SimWorld {
             this.mpcBestTraj = [];
         }
 
-        // Extract front/rear/left/right LiDAR clearance + reactive close-obstacle nudge
+        // Extract front/rear/left/right + diagonal fender LiDAR clearance
         let avoidSteer = 0.0;
         let frontMin = 28.0;
+        let frontLeftDiag = 28.0;
+        let frontRightDiag = 28.0;
         let rearMin = 28.0;
         let leftClear = 0.0, rightClear = 0.0;
         let avoidCount = 0;
@@ -675,6 +743,8 @@ export class SimWorld {
             if (normA > 0.15 && normA < 1.35) rightClear += d;
             if (normA < -0.15 && normA > -1.35) leftClear += d;
             if (Math.abs(normA) < 0.34 && d < frontMin) frontMin = d;
+            if (normA >= 0.34 && normA < 1.05 && d < frontRightDiag) frontRightDiag = d;
+            if (normA <= -0.34 && normA > -1.05 && d < frontLeftDiag) frontLeftDiag = d;
             if (Math.abs(normA) > 2.65 && d < rearMin) rearMin = d;
             if (Math.abs(normA) < 0.72 && d < 7.2) {
                 avoidSteer += (normA > 0 ? -1 : 1) * ((7.2 - d) / 7.2);
@@ -683,136 +753,292 @@ export class SimWorld {
         }
         if (avoidCount > 0) avoidSteer = (avoidSteer / avoidCount) * 0.45;
 
+        // Dynamic AEB Brake Carpet stopping distance check from main_sim.py
+        const stopDistM = Math.max(2.0, (this.car.v * this.car.v) / (2.0 * 7.2));
+        const aebAlert = this.car.v > 1.2 && frontMin < stopDistM + 0.5;
+
         const isAdaptive = this.controllerMode === "adaptive";
         let cmdThrottle = 0, cmdSteer = 0;
+        let vcuCmd = "N", targetSpeedCmd = 0;
         let rawTurnAlphaDeg = 0;
+        let turnSignals = 0;
 
-        if (this.controllerMode === "manual") {
+        if (this.hwEstop) {
+            this.autoState = "HW E-STOP";
+            this.mpcBestTraj = [];
+            vcuCmd = "B";
+            cmdSteer = 0;
+            cmdThrottle = -1.0;
+            turnSignals = 3;
+        } else if (this.controllerMode === "manual") {
             this.autoState = "MANUAL";
             this.mpcBestTraj = [];
             cmdThrottle = manualInput.throttle;
             cmdSteer = manualInput.steer;
+            vcuCmd = Math.abs(cmdThrottle) < 0.05 ? "N" : (cmdThrottle >= 0 ? "W" : "S");
+            targetSpeedCmd = Math.abs(cmdThrottle) * 9.2;
+            turnSignals = (cmdSteer < -0.15 ? 1 : 0) | (cmdSteer > 0.15 ? 2 : 0);
         } else if (this.controllerMode === "webserial" && externalCmd) {
             this.autoState = "WEBSERIAL HIL";
             this.mpcBestTraj = [];
             cmdThrottle = externalCmd.throttle;
             cmdSteer = externalCmd.steer;
+            vcuCmd = Math.abs(cmdThrottle) < 0.05 ? "B" : (cmdThrottle >= 0 ? "W" : "S");
+            targetSpeedCmd = Math.abs(cmdThrottle) * 9.2;
+            turnSignals = (cmdSteer < -0.15 ? 1 : 0) | (cmdSteer > 0.15 ? 2 : 0);
         } else if (this.goalReached) {
             this.mpcBestTraj = [];
+            vcuCmd = "B";
             cmdThrottle = -0.3;
             cmdSteer = 0;
+            targetSpeedCmd = 0;
         } else {
+            this.turnCooldownT = Math.max(0, this.turnCooldownT - dt);
             const pp = this._computePurePursuit(isAdaptive ? this.cortex.lookaheadScale : 1.0);
             rawTurnAlphaDeg = pp.alphaDeg;
 
-            // Trigger 3-Point K-Turn Reverse Arc + Re-planned A* when front is blocked or >105 deg off route
-            if (this.autoState !== "REVERSE_ARC" && this.autoState !== "MPC_UTURN") {
-                const blockedFront = frontMin < 2.4;
+            // Transition checks from LANE_FOLLOW (matches main_sim.py FSM)
+            if (this.autoState === "LANE_FOLLOW") {
+                const blockedFront = frontMin < 3.0;
                 const stuckSpin = this.stuckTimer > 0.55;
-                const sharpReverseReq = Math.abs(pp.alphaDeg) > 105.0 && frontMin < 11.5;
+                const sharpTurnReq = Math.abs(pp.alphaDeg) > 95.0 && distGoal > 6.5 && this.turnCooldownT <= 0;
 
-                if (blockedFront || stuckSpin || sharpReverseReq) {
-                    if (blockedFront || stuckSpin) {
-                        // Mark space 3.5m ahead as temporary roadblock so A* immediately reroutes OUT!
-                        this.tempAvoidPts.push({
-                            x: this.car.x + Math.cos(this.car.yaw) * 3.5,
-                            z: this.car.z + Math.sin(this.car.yaw) * 3.5
-                        });
-                        if (this.tempAvoidPts.length > 6) this.tempAvoidPts.shift();
-                        this.computeAStarRoute();
-                    }
-
-                    const newPp = this._computePurePursuit(1.0);
-                    const exitTargetYaw = (Math.abs(newPp.alphaDeg) > 30) ? newPp.targetYaw : wrapRad(this.car.yaw + Math.PI);
-                    this.lockedUturnYaw = exitTargetYaw;
+                if (sharpTurnReq && !blockedFront && !stuckSpin) {
+                    // Stop cleanly in place and execute compact K-turn / MPC U-Turn
+                    this.lockedUturnYaw = pp.targetYaw;
                     this.lockedUturnPt = { x: this.car.x, z: this.car.z };
-                    const turnSign = wrapRad(exitTargetYaw - this.car.yaw) >= 0 ? 1 : -1;
-                    const sideSign = (leftClear > rightClear) ? -1 : 1;
-                    const chosenDir = Math.abs(wrapRad(exitTargetYaw - this.car.yaw)) > 2.3 ? sideSign : turnSign;
-
-                    // Start Ali's r_turn Rear-Axle Reverse Arc if rear has room, else jump straight to compact MPC
-                    if (rearMin > 2.4 && (blockedFront || stuckSpin || frontMin < 5.5)) {
-                        this.reverseArcPts = this._buildTurnArc(this.lockedUturnYaw, chosenDir, true);
-                        this.autoState = this.reverseArcPts.length >= 2 ? "REVERSE_ARC" : "MPC_UTURN";
-                        this.reverseArcTimer = 0;
-                    } else {
-                        this.autoState = "MPC_UTURN";
-                    }
+                    this.autoState = "MPC_UTURN";
                     this.uturnTimer = 0;
-                    this.mpcPrevGear = this.autoState === "REVERSE_ARC" ? -1 : 1;
+                    this.uturnBraking = Math.abs(this.car.v) > 0.45;
+                    this.mpcPrevGear = rearMin > 2.5 && frontMin < 4.5 ? -1 : 1;
                     this.mpcGearHoldT = 0;
                     this.mpcStallT = 0;
                     this.stuckTimer = 0;
+                } else if (blockedFront || stuckSpin) {
+                    // Mark blockage ahead in A*, escalate turn angle if repeating stucks
+                    if (this.missionTime - this.lastStuckTime < 12.0) this.consecutiveStucks++;
+                    else this.consecutiveStucks = 1;
+                    this.lastStuckTime = this.missionTime;
+
+                    this.tempAvoidPts.push({
+                        x: this.car.x + Math.cos(this.car.yaw) * 3.5,
+                        z: this.car.z + Math.sin(this.car.yaw) * 3.5
+                    });
+                    if (this.tempAvoidPts.length > 6) this.tempAvoidPts.shift();
+                    this.computeAStarRoute();
+
+                    const newPp = this._computePurePursuit(1.0);
+                    this.turnDirSign = leftClear > rightClear ? -1 : 1;
+                    if (Math.abs(newPp.alphaDeg) > 40 && Math.abs(newPp.alphaDeg) < 155) {
+                        this.turnDirSign = newPp.alphaDeg >= 0 ? 1 : -1;
+                    }
+
+                    if (rearMin > 2.2) {
+                        const escAngleDeg = this.consecutiveStucks >= 2 ? 95.0 : 55.0;
+                        this.recoverTargetYaw = wrapRad(this.car.yaw + this.turnDirSign * ((escAngleDeg * Math.PI) / 180));
+                        this.reverseArcPts = this._buildTurnArc(this.recoverTargetYaw, this.turnDirSign, true);
+                        this.autoState = "REVERSE_RECOVER";
+                        this.recoverTimer = this.consecutiveStucks >= 2 ? 1.85 : 1.35;
+                        this.stuckTimer = 0;
+                    } else {
+                        this.lockedUturnYaw = Math.abs(newPp.alphaDeg) > 35 ? newPp.targetYaw : wrapRad(this.car.yaw + Math.PI);
+                        this.lockedUturnPt = { x: this.car.x, z: this.car.z };
+                        this.autoState = "MPC_UTURN";
+                        this.uturnTimer = 0;
+                        this.uturnBraking = Math.abs(this.car.v) > 0.45;
+                        this.mpcPrevGear = 1;
+                        this.mpcGearHoldT = 0;
+                        this.mpcStallT = 0;
+                        this.stuckTimer = 0;
+                    }
                 }
             }
 
             let rawSteer = 0, rawThr = 0;
-            if (this.autoState === "REVERSE_ARC") {
-                this.reverseArcTimer += dt;
-                const arcRes = this._precisionTrackArc(this.reverseArcPts, true);
-                this.mpcBestTraj = this.reverseArcPts;
-                const currErrDeg = Math.abs((wrapRad(this.lockedUturnYaw - this.ekf.yaw) * 180) / Math.PI);
+            let desiredDir = 1;
+            let wantSpeed = 0;
+            let wantBrake = false;
 
-                if (arcRes.reached || rearMin < 1.6 || this.reverseArcTimer > 2.2 || (currErrDeg < 55.0 && frontMin > 4.2 && this.reverseArcTimer > 0.7)) {
-                    this.autoState = (currErrDeg < 42.0 && frontMin > 4.2) ? "LANE_FOLLOW" : "MPC_UTURN";
-                    this.uturnTimer = 0;
-                    this.mpcPrevGear = 1;
-                    this.mpcGearHoldT = 0;
-                    this.mpcStallT = 0;
+            if (this.autoState === "REVERSE_RECOVER") {
+                turnSignals = 3; // Hazard blinkers while reversing out of blocked corridor
+                const brakingDown = this.car.v > 0.35;
+                if (brakingDown) {
+                    desiredDir = -1;
                     rawSteer = 0;
-                    rawThr = 0.25;
+                    rawThr = -1.0;
+                    wantBrake = true;
+                    this.mpcBestTraj = this.reverseArcPts;
                 } else {
-                    rawSteer = arcRes.steerRad;
-                    const tgtV = -4.0;
-                    rawThr = Math.max(-0.85, Math.min(0.4, (tgtV - this.car.v) * 0.65));
+                    this.recoverTimer -= dt;
+                    desiredDir = -1;
+                    const arcRes = this.reverseArcPts.length >= 2
+                        ? this._precisionTrackArc(this.reverseArcPts, true)
+                        : { steerRad: -this.turnDirSign * 0.56, reached: false };
+                    this.mpcBestTraj = this.reverseArcPts;
+
+                    if (this.recoverTimer <= 0 || rearMin < 1.55 || arcRes.reached) {
+                        this.autoState = "RECOVER_TURN";
+                        this.recoverTimer = this.consecutiveStucks >= 2 ? 2.4 : 1.6;
+                        this.computeAStarRoute();
+                        rawSteer = 0;
+                        rawThr = 0.0;
+                        wantBrake = true;
+                        desiredDir = 1;
+                    } else {
+                        rawSteer = arcRes.steerRad;
+                        wantSpeed = 3.8;
+                        rawThr = Math.max(-0.85, Math.min(0.4, (-3.8 - this.car.v) * 0.65));
+                    }
+                }
+            } else if (this.autoState === "RECOVER_TURN") {
+                turnSignals = this.turnDirSign < 0 ? 1 : 2;
+                const brakingDown = this.car.v < -0.35;
+                if (brakingDown) {
+                    desiredDir = 1;
+                    rawSteer = 0;
+                    rawThr = 1.0;
+                    wantBrake = true;
+                    this.mpcBestTraj = [];
+                } else {
+                    this.recoverTimer -= dt;
+                    desiredDir = 1;
+                    const errYaw = wrapRad(this.recoverTargetYaw - this.ekf.yaw);
+                    const absErrDeg = Math.abs((errYaw * 180) / Math.PI);
+                    this.mpcBestTraj = [];
+
+                    if (frontMin < 2.2 && this.recoverTimer < 1.2 && rearMin > 2.2) {
+                        const escAngleDeg = 95.0;
+                        this.consecutiveStucks++;
+                        this.turnDirSign = leftClear > rightClear ? -1 : 1;
+                        this.recoverTargetYaw = wrapRad(this.car.yaw + this.turnDirSign * ((escAngleDeg * Math.PI) / 180));
+                        this.reverseArcPts = this._buildTurnArc(this.recoverTargetYaw, this.turnDirSign, true);
+                        this.autoState = "REVERSE_RECOVER";
+                        this.recoverTimer = 1.85;
+                        wantBrake = true;
+                    } else if (this.recoverTimer <= 0 || (absErrDeg < 22.0 && frontMin > 3.8)) {
+                        this.autoState = "LANE_FOLLOW";
+                        this.turnCooldownT = 0.55;
+                        this.computeAStarRoute();
+                        rawSteer = pp.steerRad;
+                        wantSpeed = 4.5;
+                        rawThr = 0.35;
+                    } else {
+                        const maxRad = 0.56;
+                        rawSteer = Math.max(-maxRad, Math.min(maxRad, errYaw * 1.45));
+                        wantSpeed = Math.min(4.8, Math.max(2.6, frontMin * 0.85));
+                        rawThr = Math.max(-0.6, Math.min(0.85, (wantSpeed - this.car.v) * 0.60));
+                    }
                 }
             } else if (this.autoState === "MPC_UTURN") {
-                this.uturnTimer += dt;
-                this.mpcGearHoldT += dt;
-                if (Math.abs(this.car.v) < 0.7) this.mpcStallT += dt;
-                else this.mpcStallT = 0;
-
-                const currErrDeg = Math.abs((wrapRad(this.lockedUturnYaw - this.ekf.yaw) * 180) / Math.PI);
-                if ((currErrDeg < 38.0 || Math.abs(pp.alphaDeg) < 42.0) && frontMin > 4.2) {
-                    this.autoState = "LANE_FOLLOW";
-                    this.mpcBestTraj = [];
-                    this.computeAStarRoute();
-                    rawSteer = pp.steerRad;
-                    rawThr = 0.45;
-                } else if (this.uturnTimer > 4.0 && rearMin > 2.5) {
-                    // Re-seed a fresh reverse arc if tight K-turn needs another backward swing
-                    const sideSign = (leftClear > rightClear) ? -1 : 1;
-                    this.reverseArcPts = this._buildTurnArc(this.lockedUturnYaw, sideSign, true);
-                    this.autoState = this.reverseArcPts.length >= 2 ? "REVERSE_ARC" : "MPC_UTURN";
-                    this.reverseArcTimer = 0;
-                    this.uturnTimer = 0;
-                } else {
-                    const mpc = this._mpcRolloutUTurn(this.lockedUturnYaw, this.lockedUturnPt, frontMin, rearMin);
-                    if (mpc.gear !== this.mpcPrevGear) {
-                        this.mpcPrevGear = mpc.gear;
-                        this.mpcGearHoldT = 0;
-                        this.mpcStallT = 0;
+                turnSignals = 3;
+                if (this.uturnBraking) {
+                    if (Math.abs(this.car.v) <= 0.40) {
+                        this.uturnBraking = false;
+                        this.lockedUturnPt = { x: this.car.x, z: this.car.z };
+                    } else {
+                        desiredDir = 0;
+                        rawSteer = 0;
+                        wantBrake = true;
+                        rawThr = -Math.sign(this.car.v) * 1.0;
+                        this.mpcBestTraj = [];
                     }
-                    this.mpcBestTraj = mpc.traj;
-                    rawSteer = (mpc.steerDeg * Math.PI) / 180;
-                    const tgtV = mpc.gear > 0 ? 4.4 : -4.0;
-                    rawThr = Math.max(-0.85, Math.min(0.95, (tgtV - this.car.v) * 0.65));
+                }
+                if (!this.uturnBraking) {
+                    this.uturnTimer += dt;
+                    this.mpcGearHoldT += dt;
+                    if (Math.abs(this.car.v) < 0.7) this.mpcStallT += dt;
+                    else this.mpcStallT = 0;
+
+                    const currErrDeg = Math.abs((wrapRad(this.lockedUturnYaw - this.ekf.yaw) * 180) / Math.PI);
+                    if ((currErrDeg < 35.0 || Math.abs(pp.alphaDeg) < 40.0) && frontMin > 4.0) {
+                        this.autoState = "LANE_FOLLOW";
+                        this.turnCooldownT = 0.65;
+                        this.mpcBestTraj = [];
+                        this.computeAStarRoute();
+                        rawSteer = pp.steerRad;
+                        wantSpeed = 4.8;
+                        rawThr = 0.40;
+                        desiredDir = 1;
+                    } else if (this.uturnTimer > 4.5 && rearMin > 2.4) {
+                        this.turnDirSign = leftClear > rightClear ? -1 : 1;
+                        this.recoverTargetYaw = this.lockedUturnYaw;
+                        this.reverseArcPts = this._buildTurnArc(this.lockedUturnYaw, this.turnDirSign, true);
+                        this.autoState = "REVERSE_RECOVER";
+                        this.recoverTimer = 1.65;
+                        this.uturnTimer = 0;
+                        wantBrake = true;
+                    } else {
+                        const mpc = this._mpcRolloutUTurn(this.lockedUturnYaw, this.lockedUturnPt, frontMin, rearMin);
+                        if (mpc.gear !== this.mpcPrevGear) {
+                            this.mpcPrevGear = mpc.gear;
+                            this.mpcGearHoldT = 0;
+                            this.mpcStallT = 0;
+                        }
+                        desiredDir = mpc.gear;
+                        this.mpcBestTraj = mpc.traj;
+
+                        if (desiredDir * this.car.v < -0.35) {
+                            rawSteer = 0;
+                            wantBrake = true;
+                            rawThr = desiredDir > 0 ? 1.0 : -1.0;
+                        } else {
+                            rawSteer = (mpc.steerDeg * Math.PI) / 180;
+                            wantSpeed = mpc.gear > 0 ? 4.4 : 4.0;
+                            const tgtV = mpc.gear > 0 ? 4.4 : -4.0;
+                            rawThr = Math.max(-0.85, Math.min(0.95, (tgtV - this.car.v) * 0.65));
+                        }
+                    }
                 }
             } else {
                 this.autoState = "LANE_FOLLOW";
                 this.mpcBestTraj = [];
-                const maxSpd = this.mapMode === "osm" ? 9.5 : 10.5;
-                const tgtSpeed = Math.min(maxSpd * pp.speedScale, Math.max(2.6, frontMin * 0.85, distGoal * 0.6));
-                rawSteer = Math.max(-0.56, Math.min(0.56, pp.steerRad + avoidSteer));
-                rawThr = Math.max(-0.8, Math.min(1.0, (tgtSpeed - this.car.v) * 0.50));
+                desiredDir = 1;
+                if (this.car.v < -0.35) {
+                    rawSteer = 0;
+                    wantBrake = true;
+                    rawThr = 1.0;
+                } else {
+                    // 1. Corridor Road Centering (keeps vehicle off OSM sidewalks in sharp curves)
+                    let steerCmd = pp.steerRad + avoidSteer;
+                    if (this.mapMode === "osm") {
+                        const snap = this.snapToRoad(this.car.x, this.car.z);
+                        const latErr = Math.hypot(this.car.x - snap.x, this.car.z - snap.z);
+                        const halfW = (snap.roadWidth || 7.0) * 0.5;
+                        if (latErr > halfW * 0.65 && Math.abs(pp.alphaDeg) < 60.0) {
+                            const toCenterYaw = Math.atan2(snap.z - this.car.z, snap.x - this.car.x);
+                            const centerErr = wrapRad(toCenterYaw - this.ekf.yaw);
+                            steerCmd = steerCmd * 0.60 + centerErr * 0.45;
+                        }
+                    }
+
+                    // 2. Diagonal fender shield from main_sim.py (stops corner clipping)
+                    if (frontRightDiag < 2.2) steerCmd = Math.min(steerCmd, -0.38);
+                    else if (frontLeftDiag < 2.2) steerCmd = Math.max(steerCmd, 0.38);
+                    rawSteer = Math.max(-0.56, Math.min(0.56, steerCmd));
+
+                    // 3. Steer-ratio corner speed scaling + AEB Dynamic Brake Carpet
+                    const steerRatio = Math.abs(rawSteer) / 0.56;
+                    const turnSlowdown = Math.max(0.38, 1.0 - 0.62 * steerRatio);
+                    const maxSpd = this.faultLidarNoise ? 5.8 : 8.2;
+                    wantSpeed = Math.min(maxSpd * pp.speedScale * turnSlowdown, Math.max(2.6, frontMin * 0.88, distGoal * 0.65));
+
+                    if (aebAlert && frontMin < 3.4) {
+                        wantBrake = true;
+                        wantSpeed = 0;
+                        rawThr = -0.85;
+                    } else {
+                        rawThr = Math.max(-0.8, Math.min(1.0, (wantSpeed - this.car.v) * 0.55));
+                    }
+                    turnSignals = (rawSteer < -0.14 ? 1 : 0) | (rawSteer > 0.14 ? 2 : 0);
+                }
             }
 
             if (!isAdaptive) {
-                // Classical PID / Pure kinematic stack without D2Q9 anomaly modulation
                 this.estSteerCorr = 1.0;
                 this.estSteerSign = 1.0;
                 cmdSteer = rawSteer;
                 cmdThrottle = rawThr;
+                targetSpeedCmd = wantSpeed;
             } else {
                 // D2Q9 Reafference Cortex Upper Supervisor
                 const wrapDy = wrapRad(this.car.yaw - this.prevYaw);
@@ -821,27 +1047,41 @@ export class SimWorld {
                 const actualYawSign = Math.sign(wrapDy);
                 const observedPlantSign = (expectedYawSign === actualYawSign) ? 1.0 : -1.0;
 
-                const expectedAccel = this.prevThrottleCmd * 8.5 - this.car.v * 0.45;
+                const expectedDriveV = this.vcu.currentDac >= VCU_CONST.DAC_DEADBAND_JUMP
+                    ? ((this.vcu.currentDac - VCU_CONST.DAC_DEADBAND_JUMP) / (VCU_CONST.DAC_MAX_CLAMP - VCU_CONST.DAC_DEADBAND_JUMP)) * 9.2
+                    : 0;
+                const expectedAccel = (this.vcu.cmd === "W" && expectedDriveV > this.car.v + 0.5)
+                    ? (expectedDriveV - this.car.v) * 4.2
+                    : 0;
                 const actualAccel = (this.car.v - this.prevV) / Math.max(1e-3, dt);
-                const accelMismatch = (this.prevThrottleCmd > 0.25 && expectedAccel > 0.5)
+                const accelMismatch = (this.vcu.cmd === "W" && expectedAccel > 0.8)
                     ? Math.max(0, (expectedAccel - actualAccel) / expectedAccel) : 0;
 
                 this.cortex.step({
                     hasYawEvidence: hasYawEvidence && expectedYawSign !== 0 && actualYawSign !== 0,
                     observedPlantSign,
                     accelMismatch,
-                    cornerStall: this.autoState === "MPC_UTURN" ? 1.0 : Math.min(1.0, Math.abs(rawTurnAlphaDeg) / 90.0)
+                    cornerStall: (this.autoState === "MPC_UTURN" || this.autoState === "REVERSE_RECOVER")
+                        ? 1.0 : Math.min(1.0, Math.abs(rawTurnAlphaDeg) / 90.0)
                 });
 
                 this.estSteerCorr = this.cortex.steerPolarityCorr;
                 this.estSteerSign = this.cortex.steerSign;
 
                 cmdSteer = Math.max(-0.56, Math.min(0.56, rawSteer * this.estSteerSign));
-                cmdThrottle = Math.max(-0.85, Math.min(1.0, rawThr * this.cortex.throttleGain));
+                cmdThrottle = Math.max(-0.95, Math.min(1.0, rawThr * this.cortex.throttleGain));
+                targetSpeedCmd = wantSpeed * this.cortex.throttleGain;
+            }
+
+            if (wantBrake) {
+                vcuCmd = "B";
+                targetSpeedCmd = 0;
+            } else {
+                vcuCmd = desiredDir >= 0 ? "W" : "S";
             }
         }
 
-        if (!this.goalReached && this.autoState !== "MPC_UTURN" && this.autoState !== "REVERSE_ARC" && Math.abs(this.car.v) < 0.7) this.stuckTimer += dt;
+        if (!this.goalReached && !this.hwEstop && this.autoState === "LANE_FOLLOW" && Math.abs(this.car.v) < 0.7) this.stuckTimer += dt;
         else this.stuckTimer = Math.max(0, this.stuckTimer - dt * 2.0);
 
         this.prevYaw = this.car.yaw;
@@ -850,15 +1090,55 @@ export class SimWorld {
         this.prevThrottleCmd = cmdThrottle;
         this.predSteer += (cmdSteer - this.predSteer) * Math.min(1.0, dt * 10.0);
 
-        const effThrottle = cmdThrottle * (this.faultThrottleDrop ? 0.35 : 1.0);
-        const effSteer = cmdSteer * (this.faultSteerFlip ? -1.0 : 1.0);
+        // Execute Bare-Metal STM32F407 VCU Mailbox (DAC deadband/slew + TIM4 stepper + TIM3 encoder)
+        this.vcuHeartbeat = (this.vcuHeartbeat + 1) >>> 0;
+        this.vcu.hwEstop = this.hwEstop;
+        const speedNorm = Math.max(0.04, Math.min(1.0, targetSpeedCmd / 9.2));
+        const rpmStep = Math.max(1, Math.min(50, Math.round(1 + speedNorm * 49)));
+        const steerCmdSteps = Math.round((cmdSteer / VCU_CONST.MAX_STEER_RAD) * VCU_CONST.STEER_LIMIT_STEPS);
+
+        const vcuOut = this.vcu.step(dt, {
+            cmd: vcuCmd,
+            rpmStep,
+            steerCmdSteps,
+            heartbeat: this.vcuHeartbeat,
+            signals: turnSignals,
+            vReal: this.car.v
+        });
+
+        // Mirror live WebSerial STM32 hardware telemetry when physically plugged in
+        const extVcu = (this.controllerMode === "webserial" && externalCmd && externalCmd.hasVcu) ? externalCmd : null;
+        this.vcuState = {
+            cmd: this.hwEstop ? "B" : vcuCmd,
+            rpmStep,
+            steerTargetSteps: steerCmdSteps,
+            dac: extVcu ? extVcu.dac : vcuOut.dac,
+            pa4Volts: extVcu ? (extVcu.dac / 65535.0) * 3.0 : vcuOut.pa4Volts,
+            steerCurSteps: extVcu ? extVcu.steerCur : vcuOut.steerCurSteps,
+            brakeCurSteps: extVcu ? extVcu.brakeCur : vcuOut.brakeCurSteps,
+            encoderCount: extVcu ? extVcu.enc : vcuOut.encoderCount,
+            hallPeriodUs: vcuOut.hallPeriodUs,
+            estopActive: extVcu ? Boolean(extVcu.estop) : vcuOut.estopActive,
+            brakeLampOn: vcuOut.brakeLampOn || vcuCmd === "B",
+            signals: turnSignals
+        };
+
+        const effDriveFrac = vcuOut.driveFrac * (this.faultThrottleDrop ? 0.35 : 1.0);
+        const effSteer = vcuOut.steerRad * (this.faultSteerFlip ? -1.0 : 1.0);
 
         const L = 2.6;
-        const accel = effThrottle * 8.5 - this.car.v * 0.45;
-        this.car.v = Math.max(-5.0, Math.min(14.0, this.car.v + accel * dt));
-        if (this.goalReached && this.controllerMode !== "manual") this.car.v *= 0.85;
-        this.car.steer += (effSteer - this.car.steer) * Math.min(1.0, dt * 10.0);
-        this.car.throttle = effThrottle;
+        if (this.hwEstop || this.goalReached || vcuCmd === "B" || vcuOut.dac < VCU_CONST.DAC_DEADBAND_JUMP) {
+            const decel = (3.2 + vcuOut.brakeNorm * 14.5) * dt;
+            this.car.v = Math.abs(this.car.v) <= decel ? 0 : this.car.v - Math.sign(this.car.v) * decel;
+        } else {
+            const targetV = effDriveFrac * 9.2;
+            const gain = (this.autoState === "MPC_UTURN") ? 5.8 : 4.2;
+            this.car.v = Math.max(-5.2, Math.min(12.0, this.car.v + (targetV - this.car.v) * gain * dt));
+        }
+
+        if (this.uturnBraking && Math.abs(this.car.v) <= 0.15) this.car.v = 0;
+        this.car.steer += (effSteer - this.car.steer) * Math.min(1.0, dt * 14.0);
+        this.car.throttle = (vcuCmd === "B" || this.hwEstop) ? -1.0 : effDriveFrac;
 
         const nextX = this.car.x + Math.cos(this.car.yaw) * this.car.v * dt;
         const nextZ = this.car.z + Math.sin(this.car.yaw) * this.car.v * dt;
@@ -873,10 +1153,14 @@ export class SimWorld {
             this.crashCount++;
         }
 
-        const gpsNoise = this.faultLidarNoise ? 0.65 : 0.12;
-        this.ekf.x += (this.car.x + (Math.random() - 0.5) * gpsNoise - this.ekf.x) * 0.35;
-        this.ekf.z += (this.car.z + (Math.random() - 0.5) * gpsNoise - this.ekf.z) * 0.35;
-        this.ekf.yaw = this.car.yaw;
-        this.ekf.sigma = this.faultLidarNoise ? 1.85 : (0.45 + 0.04 * Math.abs(this.car.v));
+        // Real 5-state Extended Kalman Filter (TIM3 Encoder + Gyro + GPS Cut under Jam fault)
+        const yawRateTrue = (this.car.v / L) * Math.tan(this.car.steer);
+        this.ekfNav.predict(dt);
+        this.ekfNav.updateImuAndEncoder(dt, yawRateTrue, vcuOut.encoderCount, this.faultLidarNoise);
+        this.ekfNav.updateGps(this.car.x, this.car.z, this.car.yaw, !this.faultLidarNoise);
+        this.ekf.x = this.ekfNav.X[0];
+        this.ekf.z = this.ekfNav.X[1];
+        this.ekf.yaw = this.ekfNav.X[2];
+        this.ekf.sigma = this.ekfNav.sigma;
     }
 }

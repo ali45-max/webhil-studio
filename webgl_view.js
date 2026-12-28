@@ -15,7 +15,7 @@ import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
 import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
 import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
 import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
-import { latLonToENU } from "./osm_map.js?v=16";
+import { latLonToENU } from "./osm_map.js?v=18";
 
 const satTexCache = new Map();
 
@@ -256,6 +256,9 @@ export class WebGL3DView {
         const wheelMat  = new THREE.MeshStandardMaterial({ color: 0x16181c, roughness: 0.82 });
         const headMat   = new THREE.MeshBasicMaterial({ color: 0xffffff });
         this.brakeMat   = new THREE.MeshBasicMaterial({ color: 0x7a1212 });
+        this.revMat     = new THREE.MeshBasicMaterial({ color: 0x2a2c34 });
+        this.sigLMat    = new THREE.MeshBasicMaterial({ color: 0x4b3208 });
+        this.sigRMat    = new THREE.MeshBasicMaterial({ color: 0x4b3208 });
         this.modeLedMat = new THREE.MeshBasicMaterial({ color: 0x22e3d0 });
 
         const boxUnit = new THREE.BoxGeometry(1, 1, 1);
@@ -311,11 +314,16 @@ export class WebGL3DView {
         this.lidarTurret.add(cap, scanner);
         modelRoot.add(this.lidarTurret);
 
-        // Angled dual headlights & brake taillights
+        // Angled dual headlights, brake taillights, reverse lamp & 4 corner indicators (main_sim.py)
         addPart(-0.68, 0.52, 2.28, 0.36, 0.12, 0.08, headMat, 0, -18);
         addPart( 0.68, 0.52, 2.28, 0.36, 0.12, 0.08, headMat, 0,  18);
         addPart(-0.65, 0.62, -2.18, 0.42, 0.18, 0.08, this.brakeMat);
         addPart( 0.65, 0.62, -2.18, 0.42, 0.18, 0.08, this.brakeMat);
+        addPart( 0.0,  0.55, -2.18, 0.44, 0.12, 0.08, this.revMat);
+        addPart(-0.98, 0.48,  2.05, 0.12, 0.16, 0.20, this.sigLMat);
+        addPart(-0.98, 0.55, -2.05, 0.12, 0.16, 0.20, this.sigLMat);
+        addPart( 0.98, 0.48,  2.05, 0.12, 0.16, 0.20, this.sigRMat);
+        addPart( 0.98, 0.55, -2.05, 0.12, 0.16, 0.20, this.sigRMat);
 
         // 4 Steerable & Spinning Wheels
         this.wheels = [];
@@ -719,13 +727,19 @@ export class WebGL3DView {
         this.sun.target.position.set(cx, 0, cz);
         this.sun.target.updateMatrixWorld();
 
-        // Update Autonomous EV Pose, Mode Lightbar, Brake Lights, Wheels & LiDAR Puck
+        // Update Autonomous EV Pose, Mode Lightbar, VCU Brake/Reverse/Turn Signals, Wheels & LiDAR Puck
         this.carGroup.position.set(world.car.x, 0, world.car.z);
         this.carGroup.rotation.y = -world.car.yaw;
+        const vcu = world.vcuState || {};
         this.modeLedMat.color.setHex(
-            world.controllerMode === "adaptive" ? 0x22e3d0 : (world.controllerMode === "pid" ? 0xff9d3b : 0x60a5fa)
+            vcu.estopActive ? 0xff2b4f : (world.controllerMode === "adaptive" ? 0x22e3d0 : (world.controllerMode === "pid" ? 0xff9d3b : 0x60a5fa))
         );
-        this.brakeMat.color.setHex(world.car.throttle < -0.05 ? 0xff2b4f : 0x6e0f0f);
+        this.brakeMat.color.setHex((vcu.brakeLampOn || world.car.throttle < -0.05) ? 0xff2b4f : 0x6e0f0f);
+        this.revMat.color.setHex((world.car.v < -0.15 || vcu.cmd === "S") ? 0xffffff : 0x2a2c34);
+        const flash = (Math.floor(world.missionTime * 4.5) % 2) === 0;
+        const sig = vcu.signals || 0;
+        this.sigLMat.color.setHex((flash && ((sig & 1) || vcu.estopActive)) ? 0xff9d1c : 0x4b3208);
+        this.sigRMat.color.setHex((flash && ((sig & 2) || vcu.estopActive)) ? 0xff9d1c : 0x4b3208);
         this.lidarTurret.rotation.y += 0.16;
         for (const wh of this.wheels) {
             if (wh.front) wh.pivot.rotation.y = -world.car.steer;
@@ -749,7 +763,7 @@ export class WebGL3DView {
         this.goalGroup.position.set(world.parkGoal.x, 0, world.parkGoal.z);
         this.ekfRing.position.set(world.ekf.x, 0, world.ekf.z);
         this.ekfRing.scale.setScalar(world.ekf.sigma);
-        this.ekfMat.color.setHex(world.faultLidarNoise ? 0xff6b2b : 0x38bdf8);
+        this.ekfMat.color.setHex((world.ekfNav && !world.ekfNav.gpsAvailable) || world.faultLidarNoise ? 0xff9d3b : 0x38bdf8);
 
         // Update A* Route without reallocating GPU buffer
         this.pathPos[0] = world.car.x;
