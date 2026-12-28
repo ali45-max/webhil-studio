@@ -6,9 +6,9 @@
 
 Companion web edition to [`ali45-max/stm32-autonomous-hil-sim`](https://github.com/ali45-max/stm32-autonomous-hil-sim) — porting its bare-metal STM32 actuator firmware logic (`firmware/Src/main.cpp`), 5-state EKF (`ekf_navigation.py`), and driving stack (`main_sim.py` / `autonomy_stack.py`) directly to the browser without Python, PyOpenGL, ROS, or OpenOCD.
 
-![Shibuya, Tokyo — Satellite Z=18 + Crate Avoidance + D2Q9 Flip-Steer Adaptation (-1.00 ADAPTED!)](assets/shibuya_flip_steer_sat.png)
+![Paris Arc de Triomphe — Live OSM + Overture 3D Skyline, A* & STM32 VCU Telemetry](assets/paris_wide_hil.png)
 
-![Ortaköy, Istanbul — Vector Urban 3D Streets, 360° LiDAR & Live VCU Telemetry](assets/ortakoy_hil.png)
+![Ortaköy, Istanbul — Satellite Z=18, Hazard Recovery & D2Q9 Flip-Steer (-1.00 ADAPTED!)](assets/ortakoy_wide_adapted.png)
 
 ## Key Capabilities
 
