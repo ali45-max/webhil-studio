@@ -3,3 +3,5 @@ Thumbs.db
 __pycache__/
 *.pyc
 LAUNCH_KIT.md
+firmware_stm32f407_usb/build/*.o
+firmware_stm32f407_usb/build/*.map

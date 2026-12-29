@@ -1,7 +1,7 @@
 // ============================================================================
-// WebHIL Studio - Direct Chrome/Edge WebSerial Bridge (STM32 / ESP32 / Arduino)
-// Supports both simple throttle/steer frames AND Ali's bare-metal STM32F407
-// SharedHostMailbox protocol ($HIL tx -> $VCU rx @ 921600 baud, heartbeat WDG).
+// WebHIL Studio - Direct Chrome/Edge WebSerial Bridge (STM32F407 / ESP32 / Arduino)
+// Supports both simple throttle/steer CSV/JSON frames AND full bidirectional
+// STM32F407 USB-CDC / UART VCU frames ($HIL tx -> $VCU rx @ 921600 baud).
 // ============================================================================
 
 export class WebSerialBridge {
@@ -12,7 +12,18 @@ export class WebSerialBridge {
         this.connected = false;
         this.baudRate = 921600;
         this.lastRxText = "Waiting for USB device...";
-        this.externalCmd = { throttle: 0, steer: 0, hasVcu: false, dac: 0, steerCur: 0, brakeCur: 4000, enc: 0, estop: 0 };
+        this.externalCmd = {
+            throttle: 0,
+            steer: 0,
+            hasVcu: false,
+            dac: 0,
+            steerCur: 0,
+            brakeCur: 4000,
+            enc: 0,
+            estop: 0,
+            dir: 0,
+            lastRxMs: 0
+        };
         this.packetsRx = 0;
         this.packetsTx = 0;
         this.heartbeat = 0;
@@ -29,7 +40,14 @@ export class WebSerialBridge {
         this.baudRate = baudRate;
         this.port = await navigator.serial.requestPort();
         await this.port.open({ baudRate });
+        // Assert DTR/RTS so bare-metal STM32 USB_OTG_FS CDC (g_dtr) begins streaming immediately
+        try {
+            await this.port.setSignals({ dataTerminalReady: true, requestToSend: true });
+        } catch {}
         this.connected = true;
+        this.externalCmd.lastRxMs = 0;
+        this.packetsRx = 0;
+        this.packetsTx = 0;
         this.writer = this.port.writable.getWriter();
         this.readLoop();
         return true;
@@ -37,6 +55,10 @@ export class WebSerialBridge {
 
     async disconnect() {
         this.connected = false;
+        this.externalCmd = {
+            throttle: 0, steer: 0, hasVcu: false, dac: 0, steerCur: 0,
+            brakeCur: 4000, enc: 0, estop: 0, dir: 0, lastRxMs: 0
+        };
         try { if (this.reader) await this.reader.cancel(); } catch {}
         try { if (this.writer) await this.writer.releaseLock(); } catch {}
         try { if (this.port) await this.port.close(); } catch {}
@@ -61,7 +83,7 @@ export class WebSerialBridge {
                     this.lastRxText = t.slice(0, 64);
 
                     if (t.startsWith("$VCU,")) {
-                        // Raw STM32 SharedHostMailbox stream: $VCU,dac,steer_cur,brake_cur,enc,estop
+                        // STM32 VCU stream: $VCU,dac,steer_cur,brake_cur,enc,estop[,dir]
                         const p = t.slice(5).split(",");
                         if (p.length >= 5) {
                             const dac = parseInt(p[0], 10);
@@ -69,6 +91,7 @@ export class WebSerialBridge {
                             const brakeCur = parseInt(p[2], 10);
                             const enc = parseInt(p[3], 10);
                             const estop = parseInt(p[4], 10);
+                            const dir = p.length >= 6 ? (parseInt(p[5], 10) || 0) : 0;
                             if (!Number.isNaN(dac) && !Number.isNaN(steerCur)) {
                                 this.externalCmd.hasVcu = true;
                                 this.externalCmd.dac = dac;
@@ -76,8 +99,11 @@ export class WebSerialBridge {
                                 this.externalCmd.brakeCur = Number.isNaN(brakeCur) ? 4000 : brakeCur;
                                 this.externalCmd.enc = Number.isNaN(enc) ? 0 : enc;
                                 this.externalCmd.estop = Number.isNaN(estop) ? 0 : estop;
-                                this.externalCmd.steer = Math.max(-0.59, Math.min(0.59, (steerCur / 6400) * 0.5934));
-                                this.externalCmd.throttle = estop ? -1.0 : (dac >= 23200 ? (dac - 23200) / 32800 : 0);
+                                this.externalCmd.dir = dir ? 1 : 0;
+                                this.externalCmd.steer = Math.max(-0.5934, Math.min(0.5934, (steerCur / 6400) * 0.5934));
+                                const norm = dac >= 23200 ? Math.min(1, (dac - 23200) / 32800) : 0;
+                                this.externalCmd.throttle = estop ? -1.0 : (dir ? -norm : norm);
+                                this.externalCmd.lastRxMs = performance.now();
                                 this.packetsRx++;
                             }
                         }
@@ -94,6 +120,8 @@ export class WebSerialBridge {
                             if (typeof j.brake_cur === "number") this.externalCmd.brakeCur = j.brake_cur;
                             if (typeof j.enc === "number") this.externalCmd.enc = j.enc;
                             if (typeof j.estop === "number") this.externalCmd.estop = j.estop;
+                            if (typeof j.dir === "number") this.externalCmd.dir = j.dir ? 1 : 0;
+                            this.externalCmd.lastRxMs = performance.now();
                             this.packetsRx++;
                         } catch {}
                     } else {
@@ -104,6 +132,7 @@ export class WebSerialBridge {
                                 this.externalCmd.hasVcu = false;
                                 this.externalCmd.throttle = th;
                                 this.externalCmd.steer = st;
+                                this.externalCmd.lastRxMs = performance.now();
                                 this.packetsRx++;
                             }
                         }
@@ -127,12 +156,15 @@ export class WebSerialBridge {
             else if (i >= 10 && i <= 26) rMin = Math.min(rMin, d);
             else if (i >= 46 && i <= 62) lMin = Math.min(lMin, d);
         }
+        const alphaDeg = world.routeAlphaDeg || 0;
+        const distGoal = world.routeDistGoal || 0;
         const vcu = world.vcuState || {};
         const cmd = vcu.cmd || "N";
         const rpm = vcu.rpmStep || 1;
         const stCmd = vcu.steerTargetSteps || 0;
         const sig = vcu.signals || 0;
-        const msg = `$HIL,${world.car.v.toFixed(2)},${fMin.toFixed(2)},${lMin.toFixed(2)},${rMin.toFixed(2)},${world.ekf.x.toFixed(2)},${world.ekf.z.toFixed(2)},${this.heartbeat},${cmd},${rpm},${stCmd},${sig}\n`;
+        const estop = world.hwEstop ? 1 : 0;
+        const msg = `$HIL,${world.car.v.toFixed(2)},${fMin.toFixed(2)},${lMin.toFixed(2)},${rMin.toFixed(2)},${alphaDeg.toFixed(1)},${distGoal.toFixed(1)},${this.heartbeat},${cmd},${rpm},${stCmd},${sig},${estop}\n`;
         try {
             await this.writer.write(new TextEncoder().encode(msg));
             this.packetsTx++;

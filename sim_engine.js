@@ -5,8 +5,8 @@
 // Upper Layer: 16x16 D2Q9 Wave / Phonon Reafference Cortex (Anomalies & Gains)
 // ============================================================================
 
-import { D2Q9Cortex } from "./d2q9_cortex.js?v=19";
-import { STM32VCU, ExtendedKalmanFilter5, VCU_CONST } from "./stm32_vcu.js?v=19";
+import { D2Q9Cortex } from "./d2q9_cortex.js?v=20";
+import { STM32VCU, ExtendedKalmanFilter5, VCU_CONST } from "./stm32_vcu.js?v=20";
 
 function wrapRad(a) {
     while (a > Math.PI) a -= 2 * Math.PI;
@@ -77,6 +77,8 @@ export class SimWorld {
         this.ekfNav = new ExtendedKalmanFilter5(0, 0, 0);
         this.vcuHeartbeat = 0;
         this.hwEstop = false;
+        this.routeAlphaDeg = 0;
+        this.routeDistGoal = 0;
         this.vcuState = {
             cmd: "N", rpmStep: 1, dac: 0, pa4Volts: 0, steerTargetSteps: 0,
             steerCurSteps: 0, brakeCurSteps: 4000, encoderCount: 0,
@@ -805,6 +807,7 @@ export class SimWorld {
         let turnSignals = 0;
 
         if (this.hwEstop) {
+            this.routeDistGoal = distGoal;
             this.autoState = "HW E-STOP";
             this.mpcBestTraj = [];
             vcuCmd = "B";
@@ -819,14 +822,28 @@ export class SimWorld {
             vcuCmd = Math.abs(cmdThrottle) < 0.05 ? "N" : (cmdThrottle >= 0 ? "W" : "S");
             targetSpeedCmd = Math.abs(cmdThrottle) * 9.2;
             turnSignals = (cmdSteer < -0.15 ? 1 : 0) | (cmdSteer > 0.15 ? 2 : 0);
-        } else if (this.controllerMode === "webserial" && externalCmd) {
-            this.autoState = "WEBSERIAL HIL";
+        } else if (this.controllerMode === "webserial") {
+            const ppWs = this._computePurePursuit(1.0);
+            this.routeAlphaDeg = ppWs.alphaDeg || 0;
+            this.routeDistGoal = distGoal;
             this.mpcBestTraj = [];
-            cmdThrottle = externalCmd.throttle;
-            cmdSteer = externalCmd.steer;
-            vcuCmd = Math.abs(cmdThrottle) < 0.05 ? "B" : (cmdThrottle >= 0 ? "W" : "S");
-            targetSpeedCmd = Math.abs(cmdThrottle) * 9.2;
-            turnSignals = (cmdSteer < -0.15 ? 1 : 0) | (cmdSteer > 0.15 ? 2 : 0);
+            const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+            const linkFresh = externalCmd && externalCmd.lastRxMs > 0 && (nowMs - externalCmd.lastRxMs) < 1200;
+            if (!linkFresh) {
+                this.autoState = "WAIT STM32 TX...";
+                vcuCmd = "B";
+                cmdThrottle = 0;
+                cmdSteer = 0;
+                targetSpeedCmd = 0;
+                turnSignals = 3;
+            } else {
+                this.autoState = externalCmd.estop ? "STM32 E-STOP" : "WEBSERIAL HIL";
+                cmdThrottle = externalCmd.throttle;
+                cmdSteer = externalCmd.steer;
+                vcuCmd = externalCmd.estop ? "B" : (Math.abs(cmdThrottle) < 0.04 ? "B" : (cmdThrottle >= 0 ? "W" : "S"));
+                targetSpeedCmd = Math.abs(cmdThrottle) * 9.2;
+                turnSignals = externalCmd.estop ? 3 : ((cmdSteer < -0.15 ? 1 : 0) | (cmdSteer > 0.15 ? 2 : 0));
+            }
         } else if (this.goalReached) {
             this.mpcBestTraj = [];
             vcuCmd = "B";
@@ -836,6 +853,8 @@ export class SimWorld {
         } else {
             this.turnCooldownT = Math.max(0, this.turnCooldownT - dt);
             const pp = this._computePurePursuit(isAdaptive ? this.cortex.lookaheadScale : 1.0);
+            this.routeAlphaDeg = pp.alphaDeg || 0;
+            this.routeDistGoal = distGoal;
             rawTurnAlphaDeg = pp.alphaDeg;
 
             // Transition checks from LANE_FOLLOW (matches main_sim.py FSM)
@@ -1153,10 +1172,10 @@ export class SimWorld {
             vReal: this.car.v
         });
 
-        // Mirror live WebSerial STM32 hardware telemetry when physically plugged in
+        // Mirror live WebSerial STM32 hardware telemetry & physically drive vehicle when extVcu is active!
         const extVcu = (this.controllerMode === "webserial" && externalCmd && externalCmd.hasVcu) ? externalCmd : null;
         this.vcuState = {
-            cmd: this.hwEstop ? "B" : vcuCmd,
+            cmd: this.hwEstop ? "B" : (extVcu ? (extVcu.estop ? "B" : (extVcu.dac >= VCU_CONST.DAC_DEADBAND_JUMP ? (extVcu.dir ? "S" : "W") : "B")) : vcuCmd),
             rpmStep,
             steerTargetSteps: steerCmdSteps,
             dac: extVcu ? extVcu.dac : vcuOut.dac,
@@ -1165,17 +1184,32 @@ export class SimWorld {
             brakeCurSteps: extVcu ? extVcu.brakeCur : vcuOut.brakeCurSteps,
             encoderCount: extVcu ? extVcu.enc : vcuOut.encoderCount,
             hallPeriodUs: vcuOut.hallPeriodUs,
-            estopActive: extVcu ? Boolean(extVcu.estop) : vcuOut.estopActive,
-            brakeLampOn: vcuOut.brakeLampOn || vcuCmd === "B",
+            estopActive: extVcu ? Boolean(extVcu.estop || this.hwEstop) : vcuOut.estopActive,
+            brakeLampOn: extVcu ? (extVcu.dac < VCU_CONST.DAC_DEADBAND_JUMP || extVcu.brakeCur > 4100 || Boolean(extVcu.estop)) : (vcuOut.brakeLampOn || vcuCmd === "B"),
             signals: turnSignals
         };
 
-        const effDriveFrac = vcuOut.driveFrac * (this.faultThrottleDrop ? 0.35 : 1.0);
-        const effSteer = vcuOut.steerRad * (this.faultSteerFlip ? -1.0 : 1.0);
+        let activeDriveFrac = vcuOut.driveFrac;
+        let activeSteerRad = vcuOut.steerRad;
+        let activeBrakeNorm = vcuOut.brakeNorm;
+        let activeDac = vcuOut.dac;
+        if (extVcu) {
+            const hwNorm = extVcu.dac >= VCU_CONST.DAC_DEADBAND_JUMP
+                ? Math.min(1, (extVcu.dac - VCU_CONST.DAC_DEADBAND_JUMP) / (VCU_CONST.DAC_MAX_CLAMP - VCU_CONST.DAC_DEADBAND_JUMP))
+                : 0;
+            activeDriveFrac = extVcu.estop ? 0 : (extVcu.dir ? -hwNorm : hwNorm);
+            activeSteerRad = Math.max(-VCU_CONST.MAX_STEER_RAD, Math.min(VCU_CONST.MAX_STEER_RAD, (extVcu.steerCur / VCU_CONST.STEER_LIMIT_STEPS) * VCU_CONST.MAX_STEER_RAD));
+            const bSpan = VCU_CONST.BRAKE_MAX_STEPS - VCU_CONST.BRAKE_PRELOAD_STEPS;
+            activeBrakeNorm = Math.max(0, Math.min(1, (extVcu.brakeCur - VCU_CONST.BRAKE_PRELOAD_STEPS) / Math.max(1, bSpan)));
+            activeDac = extVcu.dac;
+        }
+
+        const effDriveFrac = activeDriveFrac * (this.faultThrottleDrop ? 0.35 : 1.0);
+        const effSteer = activeSteerRad * (this.faultSteerFlip ? -1.0 : 1.0);
 
         const L = 2.6;
-        if (this.hwEstop || this.goalReached || vcuCmd === "B" || vcuOut.dac < VCU_CONST.DAC_DEADBAND_JUMP) {
-            const decel = (3.2 + vcuOut.brakeNorm * 14.5) * dt;
+        if (this.hwEstop || this.goalReached || this.vcuState.cmd === "B" || activeDac < VCU_CONST.DAC_DEADBAND_JUMP) {
+            const decel = (3.2 + activeBrakeNorm * 14.5) * dt;
             this.car.v = Math.abs(this.car.v) <= decel ? 0 : this.car.v - Math.sign(this.car.v) * decel;
         } else {
             const targetV = effDriveFrac * 9.2;
@@ -1185,7 +1219,7 @@ export class SimWorld {
 
         if (this.uturnBraking && Math.abs(this.car.v) <= 0.15) this.car.v = 0;
         this.car.steer += (effSteer - this.car.steer) * Math.min(1.0, dt * 14.0);
-        this.car.throttle = (vcuCmd === "B" || this.hwEstop) ? -1.0 : effDriveFrac;
+        this.car.throttle = (this.vcuState.cmd === "B" || this.hwEstop) ? -1.0 : effDriveFrac;
 
         const nextX = this.car.x + Math.cos(this.car.yaw) * this.car.v * dt;
         const nextZ = this.car.z + Math.sin(this.car.yaw) * this.car.v * dt;

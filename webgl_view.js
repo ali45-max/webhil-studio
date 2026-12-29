@@ -15,7 +15,7 @@ import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
 import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
 import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
 import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
-import { latLonToENU } from "./osm_map.js?v=19";
+import { latLonToENU } from "./osm_map.js?v=20";
 
 const satTexCache = new Map();
 
@@ -254,7 +254,7 @@ export class WebGL3DView {
         const doorWhite = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.40 });
         const redTrim   = new THREE.MeshStandardMaterial({ color: 0xdc2828, roughness: 0.35 });
         const wheelMat  = new THREE.MeshStandardMaterial({ color: 0x16181c, roughness: 0.82 });
-        const headMat   = new THREE.MeshBasicMaterial({ color: 0xffffff });
+        this.headMat    = new THREE.MeshBasicMaterial({ color: 0xffffff });
         this.brakeMat   = new THREE.MeshBasicMaterial({ color: 0x7a1212 });
         this.revMat     = new THREE.MeshBasicMaterial({ color: 0x2a2c34 });
         this.sigLMat    = new THREE.MeshBasicMaterial({ color: 0x4b3208 });
@@ -315,8 +315,8 @@ export class WebGL3DView {
         modelRoot.add(this.lidarTurret);
 
         // Angled dual headlights, brake taillights, reverse lamp & 4 corner indicators (main_sim.py)
-        addPart(-0.68, 0.52, 2.28, 0.36, 0.12, 0.08, headMat, 0, -18);
-        addPart( 0.68, 0.52, 2.28, 0.36, 0.12, 0.08, headMat, 0,  18);
+        addPart(-0.68, 0.52, 2.28, 0.36, 0.12, 0.08, this.headMat, 0, -18);
+        addPart( 0.68, 0.52, 2.28, 0.36, 0.12, 0.08, this.headMat, 0,  18);
         addPart(-0.65, 0.62, -2.18, 0.42, 0.18, 0.08, this.brakeMat);
         addPart( 0.65, 0.62, -2.18, 0.42, 0.18, 0.08, this.brakeMat);
         addPart( 0.0,  0.55, -2.18, 0.44, 0.12, 0.08, this.revMat);
@@ -734,6 +734,7 @@ export class WebGL3DView {
         this.modeLedMat.color.setHex(
             vcu.estopActive ? 0xff2b4f : (world.controllerMode === "adaptive" ? 0x22e3d0 : (world.controllerMode === "pid" ? 0xff9d3b : 0x60a5fa))
         );
+        this.headMat.color.setHex((vcu.cmd === "W" || world.car.v > 0.25) ? 0xfff8d6 : 0x3b4252);
         this.brakeMat.color.setHex((vcu.brakeLampOn || world.car.throttle < -0.05) ? 0xff2b4f : 0x6e0f0f);
         this.revMat.color.setHex((world.car.v < -0.15 || vcu.cmd === "S") ? 0xffffff : 0x2a2c34);
         const flash = (Math.floor(world.missionTime * 4.5) % 2) === 0;
