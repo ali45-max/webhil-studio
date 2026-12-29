@@ -1,10 +1,10 @@
-# WebHIL Studio — Zero-Install 3D Autonomous HIL & STM32F407 WebSerial Bridge
+# WebHIL Studio — Browser 3D Autonomous HIL & STM32F407 WebSerial Bridge
 
 **Live Browser Demo:** https://ali45-max.github.io/webhil-studio/
 
-**WebHIL Studio** brings real-world OpenStreetMap road networks, serverless **Overture Maps** satellite-AI building footprints, 360° LiDAR, A* + kinematic MPC U-Turn planning, a **5-state Extended Kalman Filter**, an **STM32F407VGTx VCU register twin**, and direct Chrome/Edge **WebSerial (`921600` baud)** MCU streaming into a single zero-install Three.js PBR 3D web app.
+**WebHIL Studio** is a browser-based 3D Hardware-in-the-Loop (HIL) simulator built with Three.js and Chrome WebSerial. It pulls live street networks from OpenStreetMap, fills missing building footprints from Overture Maps (`buildings.pmtiles`), runs 360° LiDAR, A* routing, kinematic MPC U-turns, and a 5-state Extended Kalman Filter in the browser, and connects directly over USB CDC (`921600` baud) to an **STM32F407G-DISC1** board.
 
-Companion web edition to [`ali45-max/stm32-autonomous-hil-sim`](https://github.com/ali45-max/stm32-autonomous-hil-sim) — porting its bare-metal STM32 actuator firmware logic (`firmware/Src/main.cpp`), 5-state EKF (`ekf_navigation.py`), and driving stack (`main_sim.py` / `autonomy_stack.py`) directly to the browser without Python, PyOpenGL, ROS, or OpenOCD.
+Companion web edition to [`ali45-max/stm32-autonomous-hil-sim`](https://github.com/ali45-max/stm32-autonomous-hil-sim) — moving the desktop Python/OpenOCD simulator into static browser ES modules so anyone can test a city or plug in an STM32F407 without local setup.
 
 ![WebHIL Studio Live Demo — Satellite Bypass, Flip-Steer D2Q9 Adaptation & Shibuya Teleport](assets/webhil_demo.gif)
 
@@ -12,56 +12,43 @@ Companion web edition to [`ali45-max/stm32-autonomous-hil-sim`](https://github.c
 
 ![Ortaköy, Istanbul — Satellite Z=18, Hazard Recovery & D2Q9 Flip-Steer (-1.00 ADAPTED!)](assets/ortakoy_wide_adapted.png)
 
-## Key Capabilities
+## What It Does
 
-- **Hybrid OpenStreetMap + Overture Satellite-AI 3D Cities:** Search any city, street, or `lat, lon` (or pick *Ortaköy Istanbul*, *Isartor Munich*, *Gaziantep*, *Shibuya Tokyo*). Fetches live OSM streets + landuse (`water`, `park`, `footway`) and fills unmapped building blocks via Overture Maps `buildings.pmtiles` HTTP Range Requests with Three.js soft shadows and architectural glass facades.
-- **3 Base Map Modes (`Vector Urban` / `Satellite` / `Clean CAD`):** Switch cleanly between procedural vector landuse, `Z=18` Esri World Imagery aerial tiles aligned to ENU coordinates, or clean CAD grid.
-- **Authentic STM32F407VGTx VCU Register Twin (`stm32_vcu.js`):** Direct software port of [`firmware/Src/main.cpp`](https://github.com/ali45-max/stm32-autonomous-hil-sim/blob/main/firmware/Src/main.cpp) driving every control cycle:
+- **Live OpenStreetMap + Overture 3D Cities:** Load *Ortaköy Istanbul*, *Isartor Munich*, *Gaziantep*, *Shibuya Tokyo*, or search any city / `lat, lon`. Fetches OSM roads and landuse (`water`, `park`, `footway`) plus Overture Maps `buildings.pmtiles` via HTTP Range requests, with 3 base modes (`Vector Urban`, `Esri Z=18 Satellite`, `Clean CAD`).
+- **STM32F407VGTx VCU Register Model (`stm32_vcu.js`):** Software twin of [`firmware/Src/main.cpp`](https://github.com/ali45-max/stm32-autonomous-hil-sim/blob/main/firmware/Src/main.cpp) used in standalone browser mode:
   - `DAC1->DHR12L1` (`23200` deadband jump, `24000..56000` clamp, `+320/-450` per 10 ms slew limiter)
-  - `PA6` Hardware Direction Lockout (ramps DAC smoothly to `0` before reversing motor polarity)
+  - `PA6` direction safety lockout (ramps DAC to `0` before reversing polarity)
   - `TIM4` stepper steering (`±6400` steps) & preloaded brake actuator (`4000..4800` steps)
-  - `TIM3` quadrature encoder ticks (`0.0185 m/tick`), `TIM1` Hall period, and `300`-tick communication Watchdog + **`HW E-Stop Lockout [E]`**
-- **5-State Extended Kalman Filter (`ExtendedKalmanFilter5`):** Models `X = [x, z, yaw, v, yawRate]^T` fusing `TIM3` encoder ticks, 6-axis gyro yaw rate, and GPS fixes. Toggle **Jam GPS/LiDAR** to cut GPS and watch live IMU+Encoder dead-reckoning covariance swell (`±σ`) before snapping cleanly back on GPS lock.
-- **Driving Stack + `16×16` D2Q9 Reafference Cortex (`sim_engine.js` & `d2q9_cortex.js`):**
-  - Speed-adaptive **Anti-Orbit Pure Pursuit**, **in-place braking MPC U-Turn** when targets lie `> 95°` behind (`MPC U-Turn Trap` or clicking any road behind the car), **`REVERSE_RECOVER -> RECOVER_TURN`** (`55°/95°` escalation), OSM road-centering pull, and dynamic AEB stopping distance checks.
-  - **Flip Steer:** Click mid-turn to reverse steering polarity — `D2Q9Cortex` switches active waveguide channel (`steerPolarity` `+1.00 -> -1.00 (ADAPTED!)`) with zero crashes.
-  - **Power -65%:** Injects actuator power deficit — center waveguide raises throttle gain (`-> 2.00x`) so the STM32 DAC compensates smoothly.
-- **Zero-Driver USB WebSerial Bridge (`921600` baud):** Connect STM32, ESP32, or Arduino straight from Chrome/Edge.
-  - **Browser -> MCU:** `$HIL,<v>,<fMin>,<lMin>,<rMin>,<ekfX>,<ekfZ>,<hb>,<cmd>,<rpmStep>,<steerSteps>,<sig>\n`
-  - **MCU -> Browser:** Supports raw STM32 VCU frames (`$VCU,<dac>,<steerCur>,<brakeCur>,<enc>,<estop>\n`), CSV (`<throttle>,<steer>\n`), or JSON (`{"throttle":0.45,"steer":-0.22}\n`).
+  - `TIM3` quadrature encoder (`0.0185 m/tick`), watchdog timeout, and **`HW E-Stop Lockout [E]`**
+- **5-State Extended Kalman Filter (`ExtendedKalmanFilter5`):** State `X = [x, z, yaw, v, yawRate]^T` fusing encoder ticks, gyro yaw rate, and GPS. Clicking **Jam GPS/LiDAR** cuts GPS updates so the EKF dead-reckons on IMU + encoder and expands uncertainty (`±σ`) live.
+- **Autonomy & Fault Injection (`sim_engine.js` & `d2q9_cortex.js`):**
+  - Speed-adaptive Anti-Orbit Pure Pursuit, in-place braking MPC U-turns, lateral obstacle bypass (`Drop Crate` / `Shift + Click`), `REVERSE_RECOVER -> RECOVER_TURN`, and dynamic AEB stopping checks.
+  - **Flip Steer** reverses steering polarity mid-run so you can compare Classical PID against the `16×16` D2Q9 reafference polarity estimator (`+1.00 -> -1.00 (ADAPTED!)`).
+  - **Power -65%** injects actuator power loss; the center waveguide scales throttle gain (`-> 2.00x`) so the DAC output compensates.
 
-## Minimal STM32 / ESP32 / Arduino Test Sketch
+## Physical STM32F407G-DISC1 USB-CDC Firmware (`firmware_stm32f407_usb/`)
 
-Flash this sketch to close a real microcontroller hardware loop straight from the browser (`USB MCU HIL` mode):
+Tested live on an **STM32F407G-DISC1** over Chrome WebSerial (`USB_OTG_FS` Micro-USB `CN5`, `168 MHz` PLL / `48 MHz` USB, `~5 KB` flash, plain CMSIS registers without HAL).
 
-```cpp
-void setup() {
-  Serial.begin(921600);
-}
+- **Firmware Source & Prebuilt Binaries:**
+  - [`firmware_stm32f407_usb/Src/main.cpp`](firmware_stm32f407_usb/Src/main.cpp) — 100 Hz on-chip control loop + VCU DAC/stepper state machine
+  - [`firmware_stm32f407_usb/Src/usb_cdc_fs.cpp`](firmware_stm32f407_usb/Src/usb_cdc_fs.cpp) — `USB_OTG_FS` CDC Virtual COM driver (`PA11/PA12`)
+  - [`firmware_stm32f407_usb/build/webhil_stm32f407_usb.elf`](firmware_stm32f407_usb/build/webhil_stm32f407_usb.elf) & `.bin` — compiled with `arm-none-eabi-g++` (`build.ps1`)
+- **Hardware I/O Mapping (STM32F407G-DISC1):**
+  - `PA4` (`DAC1_OUT1`): live analog throttle voltage (`0.00 V` idle/E-Stop, `~1.1–2.6 V` under load)
+  - `PA6`: motor direction pin (protected by zero-crossing DAC ramp)
+  - `PD12` (Green): left turn indicator / E-Stop hazard
+  - `PD13` (Orange): forward headlights (fast warning pulse when obstacle `< 5 m`)
+  - `PD14` (Red): brake lamp / E-Stop / right turn indicator
+  - `PD15` (Blue): reverse lamp & live USB RX packet activity
+- **WebSerial Protocol (`921600` baud, newline-delimited ASCII):**
+  - **Browser -> STM32:** `$HIL,<v>,<fMin>,<lMin>,<rMin>,<alphaDeg>,<distGoal>,<hb>,<cmd>,<rpmStep>,<steerSteps>,<sig>,<estop>\n`
+  - **STM32 -> Browser:** `$VCU,<dac>,<steerCur>,<brakeCur>,<enc>,<estop>,<dir>\n`
 
-void loop() {
-  if (Serial.available()) {
-    String line = Serial.readStringUntil('\n');
-    if (line.startsWith("$HIL,")) {
-      float v = 0, front = 28, left = 28, right = 28;
-      sscanf(line.c_str(), "$HIL,%f,%f,%f,%f", &v, &front, &left, &right);
+## Run Locally
 
-      float throttle = (front < 5.0f) ? 0.10f : 0.65f;
-      float steer = (front < 10.0f) ? (left > right ? -0.45f : 0.45f) : 0.0f;
-
-      Serial.print(throttle, 2);
-      Serial.print(",");
-      Serial.println(steer, 2);
-    }
-  }
-}
+```bash
+python -m http.server 8765
 ```
 
-## Run Locally or Deploy to GitHub Pages
-
-1. **Local static server (no build step):**
-   ```bash
-   python -m http.server 8765
-   ```
-   Open `http://localhost:8765/` in Chrome or Edge.
-2. **GitHub Pages:** Static ES modules (`index.html`, `sim_engine.js`, `stm32_vcu.js`, `d2q9_cortex.js`, `osm_map.js`, `webgl_view.js`, `webserial_hil.js`) deploy directly from `main` over HTTPS (enabling Chrome `WebSerial`).
+Open `http://localhost:8765/` in Chrome or Edge (no build step required).
